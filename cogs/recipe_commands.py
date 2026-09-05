@@ -8,6 +8,7 @@ from datetime import datetime
 import logging
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
@@ -39,6 +40,43 @@ def _format_source_labels(sources: list[str]) -> str:
         "schema_org_recipe": "recipe site data",
     }
     return ", ".join(labels.get(source, source.replace("_", " ")) for source in sources)
+
+
+def _safe_embed_title(title: str | None, fallback: str = "Recipe idea") -> str:
+    clean_title = (title or fallback).strip() or fallback
+    return EmbedFormatter.truncate(clean_title, 256)
+
+
+def _safe_embed_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url.strip())
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return url.strip()
+    return None
+
+
+async def _safe_defer(
+    interaction: discord.Interaction,
+    *,
+    ephemeral: bool = False,
+    thinking: bool = False,
+    context: str = "recipe interaction",
+) -> bool:
+    if interaction.response.is_done():
+        return True
+    try:
+        await interaction.response.defer(ephemeral=ephemeral, thinking=thinking)
+        return True
+    except discord.NotFound:
+        logger.warning("%s expired before it could be deferred", context)
+        return False
+    except discord.HTTPException as exc:
+        if getattr(exc, "code", None) == 40060:
+            logger.info("%s was already acknowledged", context)
+            return True
+        logger.exception("Failed to defer %s", context)
+        return False
 
 
 def _recipe_next_step(extraction) -> str:
@@ -107,8 +145,8 @@ def _format_recipe_extraction_embed(extraction, submitted_by) -> discord.Embed:
         "not_recipe": discord.Color.red(),
     }.get(extraction.recipe_status, discord.Color.blurple())
 
-    title = extraction.recipe_title or extraction.title or "Recipe idea"
-    embed = discord.Embed(title=title, url=extraction.url, color=color)
+    title = _safe_embed_title(extraction.recipe_title or extraction.title)
+    embed = discord.Embed(title=title, url=_safe_embed_url(extraction.url), color=color)
     try:
         embed.timestamp = datetime.fromisoformat(extraction.captured_at)
     except (TypeError, ValueError):
@@ -303,8 +341,8 @@ def _manual_recipe_payload(
 
 def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
     embed = discord.Embed(
-        title=recipe["title"],
-        url=recipe.get("source_url"),
+        title=_safe_embed_title(recipe.get("title")),
+        url=_safe_embed_url(recipe.get("source_url")),
         color=_recipe_color(recipe.get("status")),
         description=(
             f"**ID:** `{recipe['recipe_id']}`\n"
@@ -448,25 +486,50 @@ class RecipeListView(discord.ui.View):
             self.add_item(next_button)
 
     async def _select_recipe(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer(ephemeral=self.ephemeral, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe detail selection expired before it could be deferred")
+        recipe_id = int(interaction.data["values"][0])
+        recipe = next(
+            (recipe for recipe in self.recipes if recipe.get("recipe_id") == recipe_id),
+            None,
+        )
+        if recipe:
+            try:
+                await interaction.response.send_message(
+                    embed=_format_saved_recipe_embed(recipe),
+                    ephemeral=self.ephemeral,
+                )
+            except discord.NotFound:
+                logger.warning("Recipe detail selection expired before response")
+            except discord.HTTPException:
+                logger.exception("Failed to send recipe details from list selection")
             return
 
-        recipe_id = int(interaction.data["values"][0])
-        recipe = await asyncio.to_thread(self.cog.db.get_recipe, recipe_id)
-        if not recipe:
+        if not await _safe_defer(
+            interaction,
+            ephemeral=self.ephemeral,
+            thinking=True,
+            context="Recipe detail selection",
+        ):
+            return
+
+        try:
+            recipe = await asyncio.to_thread(self.cog.db.get_recipe, recipe_id)
+            if not recipe:
+                await interaction.followup.send(
+                    embed=EmbedFormatter.format_error(f"No saved recipe found for ID `{recipe_id}`."),
+                    ephemeral=True,
+                )
+                return
+
             await interaction.followup.send(
-                embed=EmbedFormatter.format_error(f"No saved recipe found for ID `{recipe_id}`."),
+                embed=_format_saved_recipe_embed(recipe),
+                ephemeral=self.ephemeral,
+            )
+        except Exception:
+            logger.exception("Failed to open recipe details")
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_error("I could not open that recipe right now."),
                 ephemeral=True,
             )
-            return
-
-        await interaction.followup.send(
-            embed=_format_saved_recipe_embed(recipe),
-            ephemeral=self.ephemeral,
-        )
 
     async def _back(self, interaction: discord.Interaction):
         await self._change_page(interaction, self.page - 1)
@@ -475,10 +538,7 @@ class RecipeListView(discord.ui.View):
         await self._change_page(interaction, self.page + 1)
 
     async def _change_sort(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer()
-        except discord.NotFound:
-            logger.warning("Recipe sort interaction expired before it could be deferred")
+        if not await _safe_defer(interaction, context="Recipe sort interaction"):
             return
 
         await self.cog.update_recipe_list_message(
@@ -490,10 +550,7 @@ class RecipeListView(discord.ui.View):
         )
 
     async def _change_page(self, interaction: discord.Interaction, page: int):
-        try:
-            await interaction.response.defer()
-        except discord.NotFound:
-            logger.warning("Recipe pagination interaction expired before it could be deferred")
+        if not await _safe_defer(interaction, context="Recipe pagination interaction"):
             return
 
         await self.cog.update_recipe_list_message(
@@ -551,10 +608,12 @@ class RecipeRemoveView(discord.ui.View):
             self.add_item(next_button)
 
     async def _remove_selected(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove selection expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove selection",
+        ):
             return
 
         recipe_id = int(interaction.data["values"][0])
@@ -567,10 +626,12 @@ class RecipeRemoveView(discord.ui.View):
         await self._change_page(interaction, self.page + 1)
 
     async def _change_page(self, interaction: discord.Interaction, page: int):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove pagination expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove pagination",
+        ):
             return
 
         await self.cog.show_recipe_remove_list(interaction, page=page, sort=self.sort, edit=True)
@@ -604,7 +665,8 @@ class AddRecipeModal(discord.ui.Modal, title="Add a recipe"):
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="Add recipe modal"):
+            return
         await self.cog.handle_recipe_submission(
             interaction,
             title=str(self.title_input.value).strip() or None,
@@ -634,7 +696,13 @@ class RemoveRecipeModal(discord.ui.Modal, title="Remove a recipe"):
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Remove recipe modal",
+        ):
+            return
         raw_recipe_id = str(self.recipe_id_input.value).strip().lstrip("#")
         if not raw_recipe_id.isdigit():
             await interaction.followup.send(
@@ -675,10 +743,12 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:list_recipes",
     )
     async def list_recipes_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe list interaction expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe list interaction",
+        ):
             return
         await self.cog.show_recipe_list(interaction, page=1, ephemeral=True)
 
@@ -688,10 +758,12 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:remove_recipe",
     )
     async def remove_recipe_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove interaction expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove interaction",
+        ):
             return
         await self.cog.show_recipe_remove_list(interaction, page=1)
 
@@ -780,7 +852,8 @@ class RecipeCommandsCog(commands.Cog):
         title: str | None = None,
         notes: str | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe add"):
+            return
         await self.handle_recipe_submission(interaction, title=title, url=url, notes=notes)
 
     async def show_recipe_list(
@@ -923,7 +996,8 @@ class RecipeCommandsCog(commands.Cog):
         query: str | None = None,
         sort: app_commands.Choice[str] | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe list"):
+            return
         await self.show_recipe_list(
             interaction,
             page=page,
@@ -937,7 +1011,8 @@ class RecipeCommandsCog(commands.Cog):
     )
     @app_commands.describe(recipe_id="Recipe ID from /recipe list")
     async def view_recipe(self, interaction: discord.Interaction, recipe_id: int):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe view"):
+            return
         if not await self.ensure_recipes_ready():
             await interaction.followup.send(
                 embed=EmbedFormatter.format_error("Recipe storage is unavailable right now."),
@@ -978,7 +1053,8 @@ class RecipeCommandsCog(commands.Cog):
         notes: str | None = None,
         status: app_commands.Choice[str] | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe edit"):
+            return
         if not await self.ensure_recipes_ready():
             await interaction.followup.send(
                 embed=EmbedFormatter.format_error("Recipe storage is unavailable right now."),
@@ -1021,7 +1097,8 @@ class RecipeCommandsCog(commands.Cog):
     )
     @app_commands.describe(recipe_id="Recipe ID from /recipe list")
     async def remove_recipe(self, interaction: discord.Interaction, recipe_id: int):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe remove"):
+            return
         await self.remove_recipe_by_id(interaction, recipe_id)
 
     async def remove_recipe_by_id(
@@ -1236,7 +1313,13 @@ class RecipeCommandsCog(commands.Cog):
         url: str,
         title: str | None = None,
     ):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="/recipe inspect-youtube",
+        ):
+            return
 
         try:
             extraction = await asyncio.to_thread(
