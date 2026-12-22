@@ -4,6 +4,8 @@ Handles spawning and managing the scraper subprocess.
 """
 import asyncio
 import logging
+import os
+import sys
 from pathlib import Path
 
 import discord
@@ -30,6 +32,12 @@ class ScraperBridge:
         )
 
     @staticmethod
+    def get_python(analyzer_path: Path) -> str:
+        """Use review_analyzer's own environment if it has one, else the bot's Python."""
+        venv_python = analyzer_path / ".venv" / "bin" / "python"
+        return str(venv_python) if venv_python.exists() else sys.executable
+
+    @staticmethod
     async def scrape_show(imdb_id: str, content_type: str = "tvSeries") -> dict:
         """
         Trigger a scrape for a show/movie using the review_analyzer scraper.
@@ -54,7 +62,7 @@ class ScraperBridge:
 
             # Build command
             cmd = [
-                "python",
+                ScraperBridge.get_python(analyzer_path),
                 str(scraper_script),
                 imdb_id,
                 "--yes"  # Auto-confirm prompts
@@ -67,7 +75,8 @@ class ScraperBridge:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(analyzer_path)
+                cwd=str(analyzer_path),
+                env={**os.environ, "PYTHONPATH": str(analyzer_path)}
             )
 
             logger.info(f"Scraper process spawned with PID {process.pid}")

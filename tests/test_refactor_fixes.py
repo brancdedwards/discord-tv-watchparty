@@ -2,7 +2,9 @@
 import asyncio
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -147,6 +149,24 @@ class ScrapeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ScraperBridge, "scrape_show", AsyncMock(return_value={"success": True, "process": process})):
             await MovieCommandsCog.scrape_movie.callback(cog, interaction, "tt2")
         self.assertEqual(message.edit.await_args.kwargs["embed"].title, "Film")
+
+    async def test_scraper_runs_with_its_own_python_and_imports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "imdb_scraper_project").mkdir()
+            (root / "config.py").write_text("NAME = 'analyzer config'")
+            (root / "imdb_scraper_project" / "run_scraper.py").write_text(
+                "import sys, config; print(config.NAME, sys.argv[1:])"
+            )
+            self.assertEqual(ScraperBridge.get_python(root), sys.executable)
+            with patch.object(ScraperBridge, "get_scraper_path", return_value=root):
+                spawned = await ScraperBridge.scrape_show("tt1")
+                result = await ScraperBridge.wait_for_scrape(spawned["process"])
+            self.assertIn("analyzer config ['tt1', '--yes']", result["stdout"])
+
+            (root / ".venv" / "bin").mkdir(parents=True)
+            (root / ".venv" / "bin" / "python").touch()
+            self.assertEqual(ScraperBridge.get_python(root), str(root / ".venv" / "bin" / "python"))
 
 
 class WishlistTests(unittest.IsolatedAsyncioTestCase):
