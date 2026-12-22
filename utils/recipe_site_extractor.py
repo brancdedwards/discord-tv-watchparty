@@ -12,18 +12,21 @@ from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
 import argparse
+import ipaddress
 import json
 import re
+import socket
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
+MAX_PAGE_BYTES = 10_000_000
 
 
 @dataclass
@@ -145,16 +148,52 @@ def extract_recipe_site(url: str, recipe_title: str | None = None) -> RecipeSite
     return result
 
 
-def _http_get(url: str) -> str:
+class FetchError(RuntimeError):
+    """A page could not be fetched. `url` is the last address tried, after redirects."""
+
+    def __init__(self, message: str, url: str):
+        super().__init__(message)
+        self.url = url
+
+
+def _require_public_host(url: str) -> None:
+    """Refuse links to this machine or its network, since links come from chat and captions."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise FetchError("Not a web link", url)
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, None)}
+    except (OSError, UnicodeError) as exc:
+        raise FetchError("Site not found", url) from exc
+    if not all(ipaddress.ip_address(address.split("%")[0]).is_global for address in addresses):
+        raise FetchError("Not a public site", url)
+
+
+class _PublicOnlyRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_public_host(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = build_opener(_PublicOnlyRedirects)
+
+
+def fetch_page(url: str) -> tuple[str, str]:
+    """Fetch a public page and return (final URL after redirects, HTML)."""
+    _require_public_host(url)
     request = Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urlopen(request, timeout=20) as response:
+        with _opener.open(request, timeout=20) as response:
             charset = response.headers.get_content_charset() or "utf-8"
-            return response.read().decode(charset, errors="replace")
+            return response.url, response.read(MAX_PAGE_BYTES).decode(charset, errors="replace")
     except HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code}") from exc
+        raise FetchError(f"HTTP {exc.code}", exc.url or url) from exc
     except URLError as exc:
-        raise RuntimeError(str(exc.reason)) from exc
+        raise FetchError(str(exc.reason), url) from exc
+
+
+def _http_get(url: str) -> str:
+    return fetch_page(url)[1]
 
 
 def _is_http_url(url: str) -> bool:

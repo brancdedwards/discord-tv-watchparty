@@ -5,16 +5,9 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import logging
-import random
-import sys
 import asyncio
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-# Add discord-tv-watchparty to path for local imports
-SCRIPT_DIR = Path(__file__).parent.parent
-sys.path.insert(0, str(SCRIPT_DIR))
 
 from utils.db_bridge import DatabaseBridge
 from utils.embed_formatter import EmbedFormatter
@@ -37,10 +30,13 @@ class UtilitiesCog(commands.Cog):
         Get a random show suggestion from the database.
         """
         await interaction.response.defer()
+        await self.send_random_show(interaction, genre)
 
+    async def send_random_show(self, interaction: discord.Interaction, genre: str = None):
+        """Send a random suggestion. The interaction must already be deferred."""
         try:
             # Get random title from database
-            results = self.db.get_random_title(limit=1)
+            results = await asyncio.to_thread(self.db.get_random_title, limit=1)
 
             if not results:
                 await interaction.followup.send(
@@ -53,9 +49,9 @@ class UtilitiesCog(commands.Cog):
             imdb_id = results[0]["imdb_id"]
 
             # Get full data
-            series_data = self.db.get_series_by_imdb_id(imdb_id)
-            genres = self.db.get_genres(imdb_id)
-            seasons_data = self.db.get_episode_ratings_by_season(imdb_id)
+            series_data = await asyncio.to_thread(self.db.get_series_by_imdb_id, imdb_id)
+            genres = await asyncio.to_thread(self.db.get_genres, imdb_id)
+            seasons_data = await asyncio.to_thread(self.db.get_episode_ratings_by_season, imdb_id)
 
             embed = EmbedFormatter.format_series_summary(series_data, seasons_data, genres)
             embed.description = "🎲 Random show suggestion for your watchparty!"
@@ -133,23 +129,7 @@ class UtilitiesCog(commands.Cog):
 
             logger.info(f"Searching for: {query}")
 
-            # Search in titles table
-            conn = self.db.get_connection()
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT
-                        title_id,
-                        title_name,
-                        title_type,
-                        imdb_rating,
-                        num_seasons
-                    FROM titles
-                    WHERE LOWER(title_name) LIKE LOWER(%s)
-                    LIMIT 10
-                """, (f"%{query}%",))
-                rows = cur.fetchall()
-            if conn:
-                conn.close()
+            rows = await asyncio.to_thread(self.db.search_titles, query)
 
             if not rows:
                 await interaction.followup.send(
@@ -166,11 +146,11 @@ class UtilitiesCog(commands.Cog):
             )
 
             for i, row in enumerate(rows, 1):
-                imdb_id = row[0]
-                title = row[1]
-                content_type = "📺 TV" if row[2] == "tvSeries" else "🎬 Movie"
-                rating = f"⭐ {row[3]}" if row[3] else "⭐ Not rated"
-                seasons = f" • {row[4]} seasons" if row[4] and row[2] == "tvSeries" else ""
+                imdb_id = row['imdb_id']
+                title = row['title']
+                content_type = "📺 TV" if row['content_type'] == "tvSeries" else "🎬 Movie"
+                rating = f"⭐ {row['rating']}" if row['rating'] else "⭐ Not rated"
+                seasons = f" • {row['num_seasons']} seasons" if row['num_seasons'] and row['content_type'] == "tvSeries" else ""
 
                 embed.add_field(
                     name=f"{i}. {title}",
@@ -217,7 +197,7 @@ class UtilitiesCog(commands.Cog):
 
             # Check database connection
             try:
-                await asyncio.to_thread(self.db.get_wishlist)
+                await asyncio.to_thread(self.db.ping)
                 health_status["database"] = True
             except Exception as e:
                 logger.warning(f"Database health check failed: {e}")
@@ -296,7 +276,8 @@ class RandomShowView(discord.ui.View):
     @discord.ui.button(label="🎲 Try Another", style=discord.ButtonStyle.secondary)
     async def try_another(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Get another random suggestion."""
-        await self.cog.random_show(interaction, genre=None)
+        await interaction.response.defer()
+        await self.cog.send_random_show(interaction)
 
 
 async def setup(bot: commands.Bot):

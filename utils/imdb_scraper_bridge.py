@@ -4,8 +4,10 @@ Handles spawning and managing the scraper subprocess.
 """
 import asyncio
 import logging
-import os
 from pathlib import Path
+
+import discord
+
 from config import REVIEW_ANALYZER_PATH, SCRAPER_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,19 @@ class ScraperBridge:
             }
 
     @staticmethod
+    async def edit_status(interaction: discord.Interaction, message, embed: discord.Embed):
+        """
+        Edit a scrape status message.
+
+        Interaction tokens expire after 15 minutes, which a scrape can outlast,
+        so fall back to editing the message as the bot itself.
+        """
+        try:
+            await message.edit(embed=embed)
+        except discord.HTTPException:
+            await interaction.channel.get_partial_message(message.id).edit(embed=embed)
+
+    @staticmethod
     async def wait_for_scrape(process, timeout: int = SCRAPER_TIMEOUT_SECONDS) -> dict:
         """
         Wait for a scraper process to complete.
@@ -128,36 +143,3 @@ class ScraperBridge:
                 "error": str(e),
                 "returncode": -1
             }
-
-    @staticmethod
-    async def scrape_and_wait(
-        imdb_id: str,
-        content_type: str = "tvSeries",
-        timeout: int = SCRAPER_TIMEOUT_SECONDS
-    ) -> dict:
-        """
-        Scrape and wait for completion in one call.
-
-        Args:
-            imdb_id: IMDb ID
-            content_type: "tvSeries" or "movie"
-            timeout: Max seconds to wait
-
-        Returns:
-            Combined result dict
-        """
-        # Spawn scraper
-        spawn_result = await ScraperBridge.scrape_show(imdb_id, content_type)
-
-        if not spawn_result.get("success"):
-            return spawn_result
-
-        # Wait for completion
-        process = spawn_result["process"]
-        wait_result = await ScraperBridge.wait_for_scrape(process, timeout)
-
-        return {
-            **spawn_result,
-            **wait_result,
-            "process": None  # Don't include process object in final result
-        }

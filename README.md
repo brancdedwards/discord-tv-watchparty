@@ -149,15 +149,20 @@ discord-tv-watchparty/          [This bot]
 ├── bot.py                       Main entry point
 ├── config.py                    Configuration
 ├── cogs/                        Discord commands
+│   ├── title_base.py            Shared TV/movie list and scrape logic
 │   ├── tv_commands.py           /add-show, /scrape-show
 │   ├── movie_commands.py        /add-movie, /scrape-movie
+│   ├── wishlist_commands.py     /watchparty-panel, /wishlist
+│   ├── recipe_commands.py       /recipe-panel, /recipe
 │   └── utilities.py             /random-show, /help
 ├── utils/                       Utilities
 │   ├── db_bridge.py             Query review_analyzer DB
 │   ├── imdb_scraper_bridge.py   Spawn scraper subprocess
+│   ├── social_recipe_extractor.py  Read recipes from TikTok/Facebook captions
 │   └── embed_formatter.py       Format Discord embeds
 └── views/                       Button interactions
-    └── scrape_buttons.py        Selection and status buttons
+    ├── scrape_buttons.py        Selection and paging buttons
+    └── wishlist_views.py        Watchparty panel, wishlist and search buttons
 
                 ↓
          review_analyzer/       [Existing project]
