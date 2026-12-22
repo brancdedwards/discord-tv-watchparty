@@ -1,10 +1,8 @@
 import discord
 from discord.ext import commands, tasks
 import asyncio
-import os
 import logging
 import time
-import json
 from pathlib import Path
 from aiohttp import web
 from config import (
@@ -37,7 +35,6 @@ class LivingRoomBot(commands.Bot):
             intents=BOT_INTENTS,
             help_command=None
         )
-        self.active_tasks = set()
         self.start_time = time.time()
         self.health_check_failures = 0
         self.http_server = None
@@ -142,7 +139,7 @@ class LivingRoomBot(commands.Bot):
         try:
             from utils.db_bridge import DatabaseBridge
             db = DatabaseBridge()
-            await asyncio.to_thread(db.get_wishlist)  # Test database connection
+            await asyncio.to_thread(db.ping)  # Test database connection
 
             uptime = int(time.time() - self.start_time)
             health_data = {
@@ -170,7 +167,7 @@ class LivingRoomBot(commands.Bot):
             db = DatabaseBridge()
 
             # Check database
-            await asyncio.to_thread(db.get_wishlist)
+            await asyncio.to_thread(db.ping)
 
             # Check bot latency
             if self.latency > 1.0:

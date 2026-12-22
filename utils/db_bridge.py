@@ -2,6 +2,8 @@
 Database bridge for querying the review_analyzer database.
 Provides utilities to fetch series, episodes, genres, and aggregated data.
 """
+from contextlib import contextmanager
+
 import psycopg2
 from psycopg2.extras import Json
 from psycopg2 import Error
@@ -9,6 +11,10 @@ import logging
 from config import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 
 logger = logging.getLogger(__name__)
+
+
+class DatabaseUnavailable(Exception):
+    """Raised when a connection cannot be opened, so an outage never looks like empty data."""
 
 
 class DatabaseBridge:
@@ -28,7 +34,25 @@ class DatabaseBridge:
             return conn
         except Error as e:
             logger.error(f"Database connection error: {e}")
-            raise
+            raise DatabaseUnavailable("The database is unavailable right now.") from e
+
+    @staticmethod
+    @contextmanager
+    def _cursor():
+        """Yield a cursor; commit on success, roll back on error, always close."""
+        conn = DatabaseBridge.get_connection()
+        try:
+            with conn.cursor() as cur:
+                yield cur
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def ping() -> None:
+        """Run a trivial query. Raises if the database is not usable."""
+        with DatabaseBridge._cursor() as cur:
+            cur.execute("SELECT 1")
 
     @staticmethod
     def title_exists(imdb_id: str) -> bool:
@@ -42,8 +66,7 @@ class DatabaseBridge:
             True if exists, False otherwise
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute(
                     "SELECT COUNT(*) FROM titles WHERE title_id = %s",
                     (imdb_id,)
@@ -53,15 +76,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error checking if title exists: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
-
-    # Alias for backward compatibility
-    @staticmethod
-    def series_exists(imdb_id: str) -> bool:
-        """Alias for title_exists for backward compatibility."""
-        return DatabaseBridge.title_exists(imdb_id)
 
     @staticmethod
     def get_series_by_imdb_id(imdb_id: str) -> dict:
@@ -75,8 +89,7 @@ class DatabaseBridge:
             Dict with title data or None if not found
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT
                         title_id,
@@ -108,9 +121,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching title {imdb_id}: {e}")
             return None
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_genres(imdb_id: str) -> list:
@@ -124,8 +134,7 @@ class DatabaseBridge:
             List of genre strings
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT DISTINCT g.genre_name
                     FROM genres g
@@ -138,9 +147,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching genres for {imdb_id}: {e}")
             return []
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_episode_ratings_by_season(imdb_id: str) -> dict:
@@ -154,8 +160,7 @@ class DatabaseBridge:
             Dict mapping season number to avg rating
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT
                         season,
@@ -177,79 +182,27 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching season ratings for {imdb_id}: {e}")
             return {}
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
-    def get_series_by_title(title: str, limit: int = 10) -> list:
-        """
-        Search for series by title (case-insensitive).
-
-        Args:
-            title: Series title to search for
-            limit: Max results
-
-        Returns:
-            List of matching series
-        """
-        try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT
-                        title_id,
-                        title_name,
-                        num_seasons,
-                        imdb_rating
-                    FROM titles
-                    WHERE LOWER(title_name) LIKE LOWER(%s)
-                    LIMIT %s
-                """, (f"%{title}%", limit))
-                rows = cur.fetchall()
-                return [
-                    {
-                        "imdb_id": row[0],
-                        "title": row[1],
-                        "num_seasons": row[2],
-                        "rating": row[3]
-                    }
-                    for row in rows
-                ]
-        except Error as e:
-            logger.error(f"Error searching for series: {e}")
-            return []
-        finally:
-            if conn:
-                conn.close()
-
-    @staticmethod
-    def get_top_seasons(imdb_id: str, limit: int = 3) -> list:
-        """
-        Get top-rated seasons for a series.
-
-        Args:
-            imdb_id: IMDb ID
-            limit: Number of top seasons to return
-
-        Returns:
-            List of (season_number, avg_rating) tuples
-        """
-        try:
-            seasons_data = DatabaseBridge.get_episode_ratings_by_season(imdb_id)
-            if not seasons_data:
-                return []
-
-            # Sort by rating descending
-            sorted_seasons = sorted(
-                seasons_data.items(),
-                key=lambda x: x[1]["avg_rating"] if x[1]["avg_rating"] else 0,
-                reverse=True
-            )
-            return sorted_seasons[:limit]
-        except Exception as e:
-            logger.error(f"Error getting top seasons for {imdb_id}: {e}")
-            return []
+    def search_titles(query: str, limit: int = 10) -> list:
+        """Search scraped shows and movies by title (case-insensitive)."""
+        with DatabaseBridge._cursor() as cur:
+            cur.execute("""
+                SELECT title_id, title_name, title_type, imdb_rating, num_seasons
+                FROM titles
+                WHERE LOWER(title_name) LIKE LOWER(%s)
+                LIMIT %s
+            """, (f"%{query}%", limit))
+            return [
+                {
+                    "imdb_id": row[0],
+                    "title": row[1],
+                    "content_type": row[2],
+                    "rating": row[3],
+                    "num_seasons": row[4]
+                }
+                for row in cur.fetchall()
+            ]
 
     @staticmethod
     def get_random_title(limit: int = 1) -> list:
@@ -263,8 +216,7 @@ class DatabaseBridge:
             List of random title dicts
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT
                         title_id,
@@ -289,9 +241,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching random title: {e}")
             return []
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def add_to_queue(
@@ -317,8 +266,7 @@ class DatabaseBridge:
             Dict with queue entry or error
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     INSERT INTO scrape_queue
                     (imdb_id, title, content_type, year, poster_url, rating, status)
@@ -326,7 +274,6 @@ class DatabaseBridge:
                     RETURNING id, imdb_id, title, status, added_at
                 """, (imdb_id, title, content_type, year, poster_url, rating))
                 row = cur.fetchone()
-                conn.commit()
 
                 if row:
                     return {
@@ -340,9 +287,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error adding to queue: {e}")
             return {"success": False, "error": str(e)}
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_pending_queue(limit: int = 10) -> list:
@@ -356,8 +300,7 @@ class DatabaseBridge:
             List of pending queue items
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT id, imdb_id, title, content_type, year, rating, added_at
                     FROM scrape_queue
@@ -381,9 +324,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching queue: {e}")
             return []
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def update_queue_item(queue_id: int, imdb_id: str = None, status: str = None, error_message: str = None) -> bool:
@@ -400,8 +340,7 @@ class DatabaseBridge:
             True if successful
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 updates = []
                 params = []
 
@@ -425,14 +364,10 @@ class DatabaseBridge:
                 params.append(queue_id)
                 query = f"UPDATE scrape_queue SET {', '.join(updates)} WHERE id = %s"
                 cur.execute(query, params)
-                conn.commit()
                 return True
         except Error as e:
             logger.error(f"Error updating queue item: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_all_titles(content_type: str = "tv_series", limit: int = 10, offset: int = 0, sort_by: str = "title") -> tuple:
@@ -449,8 +384,7 @@ class DatabaseBridge:
             (total_count, results_list)
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 # Get total count
                 cur.execute(
                     "SELECT COUNT(*) FROM titles WHERE title_type = %s",
@@ -495,9 +429,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching titles: {e}")
             return (0, [])
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def add_to_wishlist(title_id: str, title_name: str, content_type: str, added_by: str, aggregate_rating: float = None) -> bool:
@@ -515,8 +446,7 @@ class DatabaseBridge:
             True if added, False if already in wishlist
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 # Check if already in wishlist
                 cur.execute(
                     "SELECT COUNT(*) FROM wishlist WHERE title_id = %s",
@@ -531,14 +461,10 @@ class DatabaseBridge:
                     VALUES (%s, %s, %s, %s, %s)
                 """, (title_id, title_name, content_type, added_by, aggregate_rating))
 
-                conn.commit()
                 return True
         except Error as e:
             logger.error(f"Error adding to wishlist: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_wishlist() -> list:
@@ -549,8 +475,7 @@ class DatabaseBridge:
             List of dicts with wishlist items
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT wishlist_id, title_id, title_name, content_type, added_by, added_at, aggregate_rating
                     FROM wishlist
@@ -573,9 +498,6 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error fetching wishlist: {e}")
             return []
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def remove_from_wishlist(title_id: str) -> bool:
@@ -589,20 +511,15 @@ class DatabaseBridge:
             True if removed, False if not found
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute(
                     "DELETE FROM wishlist WHERE title_id = %s",
                     (title_id,)
                 )
-                conn.commit()
                 return cur.rowcount > 0
         except Error as e:
             logger.error(f"Error removing from wishlist: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def update_wishlist_rating(title_id: str, aggregate_rating: float) -> bool:
@@ -617,20 +534,15 @@ class DatabaseBridge:
             True if updated, False otherwise
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute(
                     "UPDATE wishlist SET aggregate_rating = %s WHERE title_id = %s",
                     (aggregate_rating, title_id)
                 )
-                conn.commit()
                 return cur.rowcount > 0
         except Error as e:
             logger.error(f"Error updating wishlist rating: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def wishlist_item_exists(title_id: str) -> bool:
@@ -644,8 +556,7 @@ class DatabaseBridge:
             True if in wishlist, False otherwise
         """
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute(
                     "SELECT COUNT(*) FROM wishlist WHERE title_id = %s",
                     (title_id,)
@@ -655,44 +566,12 @@ class DatabaseBridge:
         except Error as e:
             logger.error(f"Error checking wishlist: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
-
-    @staticmethod
-    def wishlist_item_exists_by_name(title_name: str) -> bool:
-        """
-        Check if a title is in the wishlist by name.
-
-        Args:
-            title_name: Title name
-
-        Returns:
-            True if in wishlist, False otherwise
-        """
-        try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT COUNT(*) FROM wishlist WHERE LOWER(title_name) = LOWER(%s)",
-                    (title_name,)
-                )
-                count = cur.fetchone()[0]
-                return count > 0
-        except Error as e:
-            logger.error(f"Error checking wishlist: {e}")
-            return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def ensure_recipes_schema() -> bool:
         """Create recipe storage tables if they do not exist."""
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS recipes (
                         recipe_id SERIAL PRIMARY KEY,
@@ -726,22 +605,16 @@ class DatabaseBridge:
                     CREATE INDEX IF NOT EXISTS idx_recipes_title_lower
                     ON recipes (LOWER(title))
                 """)
-                conn.commit()
                 return True
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error ensuring recipes schema: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def add_recipe(recipe: dict) -> dict:
         """Add a recipe or recipe idea and return the saved row."""
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 source_url = recipe.get("source_url")
                 if source_url:
                     cur.execute(
@@ -787,22 +660,16 @@ class DatabaseBridge:
                     recipe.get("captured_at")
                 ))
                 recipe_id = cur.fetchone()[0]
-                conn.commit()
                 return {"success": True, "recipe_id": recipe_id}
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error adding recipe: {e}")
             return {"success": False, "error": str(e)}
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_recipes(limit: int = 10, offset: int = 0, query: str = None, sort: str = "oldest") -> tuple:
         """Return (total_count, recipes) for the saved recipe list."""
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 params = []
                 where = ""
                 if query:
@@ -835,20 +702,15 @@ class DatabaseBridge:
                     LIMIT %s OFFSET %s
                 """, params + [limit, offset])
                 return total, [DatabaseBridge._recipe_row_to_dict(row) for row in cur.fetchall()]
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error fetching recipes: {e}")
             return 0, []
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def get_recipe(recipe_id: int) -> dict:
         """Get one saved recipe by ID."""
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("""
                     SELECT recipe_id, title, source_url, source_type, source_title,
                            channel, status, confidence, added_by, notes,
@@ -859,16 +721,21 @@ class DatabaseBridge:
                 """, (recipe_id,))
                 row = cur.fetchone()
                 return DatabaseBridge._recipe_row_to_dict(row) if row else None
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error fetching recipe {recipe_id}: {e}")
             return None
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
-    def update_recipe(recipe_id: int, title: str = None, notes: str = None, status: str = None) -> bool:
-        """Update basic editable recipe fields."""
+    def update_recipe(
+        recipe_id: int,
+        title: str = None,
+        notes: str = None,
+        status: str = None,
+        ingredients: list = None,
+        instructions: list = None,
+        tags: list = None,
+    ) -> bool:
+        """Update the given recipe fields and leave the rest alone."""
         updates = []
         params = []
         if title:
@@ -880,41 +747,33 @@ class DatabaseBridge:
         if status:
             updates.append("status = %s")
             params.append(status)
+        for column, values in (("ingredients", ingredients), ("instructions", instructions), ("tags", tags)):
+            if values:
+                updates.append(f"{column} = %s")
+                params.append(Json(values))
         if not updates:
             return False
 
         updates.append("updated_at = NOW()")
         params.append(recipe_id)
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute(f"UPDATE recipes SET {', '.join(updates)} WHERE recipe_id = %s", params)
-                conn.commit()
                 return cur.rowcount > 0
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error updating recipe {recipe_id}: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def remove_recipe(recipe_id: int) -> bool:
         """Remove a saved recipe."""
-        conn = None
         try:
-            conn = DatabaseBridge.get_connection()
-            with conn.cursor() as cur:
+            with DatabaseBridge._cursor() as cur:
                 cur.execute("DELETE FROM recipes WHERE recipe_id = %s", (recipe_id,))
-                conn.commit()
                 return cur.rowcount > 0
-        except Error as e:
+        except (Error, DatabaseUnavailable) as e:
             logger.error(f"Error removing recipe {recipe_id}: {e}")
             return False
-        finally:
-            if conn:
-                conn.close()
 
     @staticmethod
     def _recipe_row_to_dict(row) -> dict:
@@ -942,12 +801,3 @@ class DatabaseBridge:
             "added_at": row[18],
             "updated_at": row[19]
         }
-
-    @staticmethod
-    def close_connection(conn):
-        """Close database connection."""
-        if conn:
-            try:
-                conn.close()
-            except Error:
-                pass

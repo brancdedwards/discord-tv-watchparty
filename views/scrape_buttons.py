@@ -3,9 +3,6 @@ Discord button views for interactive scraping workflow.
 """
 import discord
 from discord.ui import View, Button
-import logging
-
-logger = logging.getLogger(__name__)
 
 
 class IMDbSelectionView(View):
@@ -43,7 +40,7 @@ class IMDbSelectionView(View):
             button.callback = self._create_callback(i)
             self.add_item(button)
 
-    async def _create_callback(self, index: int):
+    def _create_callback(self, index: int):
         """Create callback for a specific button."""
         async def button_callback(interaction: discord.Interaction):
             await interaction.response.defer()
@@ -52,63 +49,6 @@ class IMDbSelectionView(View):
             self.stop()
 
         return button_callback
-
-
-class ScrapeStatusView(View):
-    """
-    View with buttons for scrape status (cancel, refresh).
-    Shows during active scraping.
-    """
-
-    def __init__(self, process=None, timeout: int = 900):  # 15 mins
-        """
-        Initialize status view.
-
-        Args:
-            process: The asyncio Process object (for kill)
-            timeout: How long buttons are active
-        """
-        super().__init__(timeout=timeout)
-        self.process = process
-        self.cancelled = False
-
-    @discord.ui.button(label="Cancel Scrape", style=discord.ButtonStyle.danger)
-    async def cancel_button(self, interaction: discord.Interaction, button: Button):
-        """Cancel the scrape."""
-        if self.process and self.process.returncode is None:
-            self.process.kill()
-            self.cancelled = True
-            logger.info(f"Scrape cancelled by {interaction.user}")
-
-        await interaction.response.defer()
-        await interaction.followup.send(
-            "❌ Scrape cancelled.",
-            ephemeral=True
-        )
-        self.stop()
-
-
-class RandomizeView(View):
-    """
-    Simple view with a "Try Another" button for random genre suggestions.
-    """
-
-    def __init__(self, callback, timeout: int = 300):
-        """
-        Initialize randomize view.
-
-        Args:
-            callback: Async callback function(interaction)
-            timeout: How long buttons are active
-        """
-        super().__init__(timeout=timeout)
-        self.callback = callback
-
-    @discord.ui.button(label="🎲 Try Another", style=discord.ButtonStyle.secondary)
-    async def randomize_button(self, interaction: discord.Interaction, button: Button):
-        """Get another random suggestion."""
-        await interaction.response.defer()
-        await self.callback(interaction)
 
 
 class PaginationView(View):
@@ -132,18 +72,15 @@ class PaginationView(View):
         self.total = total
         self.page_size = page_size
         self.current_offset = current_offset
-        self.max_page = (total + page_size - 1) // page_size
+        self.previous_button.disabled = current_offset <= 0
+        self.next_button.disabled = current_offset + page_size >= total
 
     @discord.ui.button(label="◀ Previous", style=discord.ButtonStyle.primary)
     async def previous_button(self, interaction: discord.Interaction, button: Button):
         """Go to previous page."""
-        if self.current_offset > 0:
-            self.current_offset -= self.page_size
-            await self.callback(interaction, self.current_offset)
+        await self.callback(interaction, max(0, self.current_offset - self.page_size))
 
     @discord.ui.button(label="Next ▶", style=discord.ButtonStyle.primary)
     async def next_button(self, interaction: discord.Interaction, button: Button):
         """Go to next page."""
-        if self.current_offset + self.page_size < self.total:
-            self.current_offset += self.page_size
-            await self.callback(interaction, self.current_offset)
+        await self.callback(interaction, self.current_offset + self.page_size)

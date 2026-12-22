@@ -28,8 +28,6 @@ REVIEW_ANALYZER_PATH = os.getenv(
 
 # ===== Scraper Config =====
 SCRAPER_TIMEOUT_SECONDS = 900  # 15 minutes
-SCRAPER_POLL_INTERVAL = 5  # Check every 5 seconds
-MAX_SCRAPE_POLLS = SCRAPER_TIMEOUT_SECONDS // SCRAPER_POLL_INTERVAL
 
 # ===== Permissions =====
 # Discord user IDs who can trigger scrapes (prevent rate limiting)

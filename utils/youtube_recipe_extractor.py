@@ -16,7 +16,7 @@ import os
 import re
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
@@ -269,7 +269,7 @@ def _classify_recipe(result: YouTubeRecipeExtraction) -> None:
 
     result.ingredients = _extract_ingredients(result.description)
     result.instructions = _extract_instructions(result.description)
-    result.tags = _detect_tags(normalized)
+    result.tags = detect_tags(normalized)
 
     has_recipe_words = any(
         word in normalized
@@ -426,7 +426,7 @@ def _looks_like_new_section(line: str) -> bool:
     }
 
 
-def _detect_tags(text: str) -> list[str]:
+def detect_tags(text: str) -> list[str]:
     tag_rules = {
         "chicken": ("chicken breast", "chicken thigh", "chicken thighs", "whole chicken"),
         "pasta": ("pasta", "spaghetti", "linguine", "penne"),

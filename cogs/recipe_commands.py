@@ -6,22 +6,25 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import logging
-import sys
-from pathlib import Path
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-logger = logging.getLogger(__name__)
-
-SCRIPT_DIR = Path(__file__).parent.parent
-sys.path.insert(0, str(SCRIPT_DIR))
-
 from utils.embed_formatter import EmbedFormatter
 from utils.db_bridge import DatabaseBridge
 from utils.youtube_recipe_extractor import extract_youtube_recipe
 from utils.recipe_site_extractor import extract_recipe_site
+from utils.social_recipe_extractor import extract_social_recipe, recipe_from_text, social_platform
+
+logger = logging.getLogger(__name__)
+
+PAGE_SIZE = 10
+MAX_INGREDIENTS_SHOWN = 12
+MAX_STEPS_SHOWN = 6
+EMBED_FIELD_LIMIT = 1024
+FULL_RECIPE_PAGE_LENGTH = 4000  # Discord allows 4096 in an embed description
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -37,8 +40,70 @@ def _format_source_labels(sources: list[str]) -> str:
         "caption_transcript": "captions/transcript",
         "youtube_api_comments": "YouTube comments",
         "schema_org_recipe": "recipe site data",
+        "tiktok_caption": "TikTok caption",
+        "facebook_caption": "Facebook caption",
+        "linked_recipe_site": "recipe site linked in the caption",
     }
     return ", ".join(labels.get(source, source.replace("_", " ")) for source in sources)
+
+
+def _safe_embed_title(title: str | None, fallback: str = "Recipe idea") -> str:
+    clean_title = (title or fallback).strip() or fallback
+    return EmbedFormatter.truncate(clean_title, 256)
+
+
+def _safe_embed_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url.strip())
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return url.strip()
+    return None
+
+
+def _log_missed(interaction: discord.Interaction, context: str) -> None:
+    """Explain a click Discord would not let us answer, using its age to tell why."""
+    age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    if age < 2.5:
+        reason = "it was still fresh, so another copy of the bot may have answered first"
+    else:
+        reason = "it reached the bot too late"
+    logger.warning("%s could not be answered %.1fs after the click: %s", context, age, reason)
+
+
+async def _safe_defer(
+    interaction: discord.Interaction,
+    *,
+    ephemeral: bool = False,
+    thinking: bool = False,
+    context: str = "recipe interaction",
+) -> bool:
+    if interaction.response.is_done():
+        return True
+    try:
+        await interaction.response.defer(ephemeral=ephemeral, thinking=thinking)
+        return True
+    except discord.NotFound:
+        _log_missed(interaction, context)
+        return False
+    except discord.HTTPException as exc:
+        if getattr(exc, "code", None) == 40060:
+            # This process had not answered yet (checked above), so another copy did.
+            _log_missed(interaction, context)
+            return False
+        logger.exception("Failed to defer %s", context)
+        return False
+
+
+async def _open_modal(interaction: discord.Interaction, modal: discord.ui.Modal, context: str) -> None:
+    try:
+        await interaction.response.send_modal(modal)
+    except discord.NotFound:
+        _log_missed(interaction, context)
+    except discord.HTTPException as exc:
+        if exc.code != 40060:
+            raise
+        _log_missed(interaction, context)
 
 
 def _recipe_next_step(extraction) -> str:
@@ -107,8 +172,8 @@ def _format_recipe_extraction_embed(extraction, submitted_by) -> discord.Embed:
         "not_recipe": discord.Color.red(),
     }.get(extraction.recipe_status, discord.Color.blurple())
 
-    title = extraction.recipe_title or extraction.title or "Recipe idea"
-    embed = discord.Embed(title=title, url=extraction.url, color=color)
+    title = _safe_embed_title(extraction.recipe_title or extraction.title)
+    embed = discord.Embed(title=title, url=_safe_embed_url(extraction.url), color=color)
     try:
         embed.timestamp = datetime.fromisoformat(extraction.captured_at)
     except (TypeError, ValueError):
@@ -251,7 +316,7 @@ def _recipe_sort_label(sort: str) -> str:
     return labels.get(sort, labels["oldest"])
 
 
-def _display_index(page: int, position: int, page_size: int = 10) -> int:
+def _display_index(page: int, position: int, page_size: int = PAGE_SIZE) -> int:
     return ((max(page, 1) - 1) * page_size) + position + 1
 
 
@@ -303,8 +368,8 @@ def _manual_recipe_payload(
 
 def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
     embed = discord.Embed(
-        title=recipe["title"],
-        url=recipe.get("source_url"),
+        title=_safe_embed_title(recipe.get("title")),
+        url=_safe_embed_url(recipe.get("source_url")),
         color=_recipe_color(recipe.get("status")),
         description=(
             f"**ID:** `{recipe['recipe_id']}`\n"
@@ -328,16 +393,15 @@ def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
             missing.append("steps")
         if missing:
             embed.add_field(name="Recipe Text", value=f"Missing: {', '.join(missing)}.", inline=False)
-    if recipe.get("ingredients"):
-        ingredients = "\n".join(f"- {item}" for item in recipe["ingredients"][:12])
-        if len(recipe["ingredients"]) > 12:
-            ingredients += f"\n...and {len(recipe['ingredients']) - 12} more"
-        embed.add_field(name="Ingredients", value=EmbedFormatter.truncate(ingredients), inline=False)
-    if recipe.get("instructions"):
-        steps = "\n".join(f"{idx}. {step}" for idx, step in enumerate(recipe["instructions"][:6], 1))
-        if len(recipe["instructions"]) > 6:
-            steps += f"\n...and {len(recipe['instructions']) - 6} more"
-        embed.add_field(name="Steps", value=EmbedFormatter.truncate(steps), inline=False)
+    for name, lines, limit in (
+        ("Ingredients", _ingredient_lines(recipe), MAX_INGREDIENTS_SHOWN),
+        ("Steps", _step_lines(recipe), MAX_STEPS_SHOWN),
+    ):
+        if lines:
+            text = "\n".join(lines[:limit])
+            if len(lines) > limit:
+                text += f"\n...and {len(lines) - limit} more"
+            embed.add_field(name=name, value=EmbedFormatter.truncate(text), inline=False)
     if recipe.get("source_links"):
         links = "\n".join(recipe["source_links"][:3])
         if len(recipe["source_links"]) > 3:
@@ -345,6 +409,185 @@ def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
         embed.add_field(name="Links", value=EmbedFormatter.truncate(links, 700), inline=False)
     embed.set_footer(text=f"Added by {recipe.get('added_by') or 'Unknown'}")
     return embed
+
+
+def _ingredient_lines(recipe: dict) -> list[str]:
+    return [f"- {item}" for item in recipe.get("ingredients") or []]
+
+
+def _step_lines(recipe: dict) -> list[str]:
+    return [f"{index}. {step}" for index, step in enumerate(recipe.get("instructions") or [], 1)]
+
+
+def _is_cut_off(recipe: dict) -> bool:
+    """True when the saved-recipe card cannot show the whole recipe."""
+    ingredients, steps = _ingredient_lines(recipe), _step_lines(recipe)
+    return (
+        len(ingredients) > MAX_INGREDIENTS_SHOWN
+        or len(steps) > MAX_STEPS_SHOWN
+        or any(
+            len(text) > EMBED_FIELD_LIMIT
+            for text in ("\n".join(ingredients), "\n".join(steps), recipe.get("notes") or "")
+        )
+    )
+
+
+def _full_recipe_embeds(recipe: dict) -> list[discord.Embed]:
+    """The whole recipe, split over as many embeds as Discord's size limit needs."""
+    lines = []
+    for heading, section in (
+        ("Ingredients", _ingredient_lines(recipe)),
+        ("Steps", _step_lines(recipe)),
+        ("Notes", (recipe.get("notes") or "").splitlines()),
+    ):
+        if section:
+            lines += [f"**{heading}**", *section, ""]
+
+    pages = [""]
+    for line in lines:
+        for start in range(0, max(len(line), 1), FULL_RECIPE_PAGE_LENGTH):
+            part = line[start:start + FULL_RECIPE_PAGE_LENGTH]
+            if len(pages[-1]) + len(part) + 1 > FULL_RECIPE_PAGE_LENGTH:
+                pages.append("")
+            pages[-1] += part + "\n"
+
+    embeds = [
+        discord.Embed(description=page.strip(), color=_recipe_color(recipe.get("status")))
+        for page in pages if page.strip()
+    ] or [discord.Embed(description="No ingredients or steps saved yet.")]
+    embeds[0].title = _safe_embed_title(recipe.get("title"))
+    embeds[0].url = _safe_embed_url(recipe.get("source_url"))
+    return embeds
+
+
+class ShowFullRecipeButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"recipe_full:(?P<recipe_id>\d+)",
+):
+    """Shows the whole recipe privately. The ID is in the button, so it survives restarts."""
+
+    def __init__(self, recipe_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Show full recipe",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"recipe_full:{recipe_id}",
+            )
+        )
+        self.recipe_id = recipe_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["recipe_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _safe_defer(interaction, ephemeral=True, thinking=True, context="Show full recipe"):
+            return
+        recipe = await asyncio.to_thread(DatabaseBridge.get_recipe, self.recipe_id)
+        if not recipe:
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_error("I could not open that recipe. It may have been removed."),
+                ephemeral=True,
+            )
+            return
+        for embed in _full_recipe_embeds(recipe):
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+def _is_incomplete(recipe: dict) -> bool:
+    return not (recipe.get("ingredients") and recipe.get("instructions"))
+
+
+def _merge_pasted_text(recipe: dict, text: str) -> dict:
+    """Return the recipe fields that pasted text changes. Text that is not a recipe goes in the notes."""
+    pasted = recipe_from_text(text)
+    if not (pasted.ingredients or pasted.instructions):
+        return {"notes": "\n\n".join(filter(None, [recipe.get("notes"), text.strip()]))}
+
+    changes = {
+        "ingredients": pasted.ingredients or recipe.get("ingredients") or [],
+        "instructions": pasted.instructions or recipe.get("instructions") or [],
+        "tags": list(dict.fromkeys([*(recipe.get("tags") or []), *pasted.tags])),
+    }
+    changes["status"] = "partial_recipe" if _is_incomplete(changes) else "complete_recipe"
+    if pasted.recipe_title and recipe.get("title") in (None, "", "Recipe idea"):
+        changes["title"] = pasted.recipe_title
+    return changes
+
+
+async def _add_text_and_reply(interaction: discord.Interaction, recipe_id: int, text: str):
+    """Add pasted recipe text to a saved recipe and show the result."""
+    recipe = await asyncio.to_thread(DatabaseBridge.get_recipe, recipe_id)
+    changes = _merge_pasted_text(recipe, text) if recipe else {}
+    if not recipe or not await asyncio.to_thread(DatabaseBridge.update_recipe, recipe_id, **changes):
+        await interaction.followup.send(
+            embed=EmbedFormatter.format_error("I could not update that recipe. It may have been removed."),
+            ephemeral=True,
+        )
+        return
+    if "ingredients" in changes:
+        note = f"Added {len(changes['ingredients'])} ingredients and {len(changes['instructions'])} steps."
+    else:
+        note = "I could not find ingredients or steps in that text, so I added it to the notes."
+    message = _saved_recipe_message({**recipe, **changes})
+    message["embed"].add_field(name="Updated", value=note, inline=False)
+    await interaction.followup.send(**message)
+
+
+class PasteRecipeModal(discord.ui.Modal, title="Paste recipe text"):
+    text_input = discord.ui.TextInput(
+        label="Recipe text",
+        placeholder="Paste the caption or recipe. I will sort out the ingredients and steps.",
+        max_length=4000,
+        style=discord.TextStyle.paragraph,
+    )
+
+    def __init__(self, recipe_id: int):
+        super().__init__()
+        self.recipe_id = recipe_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await _safe_defer(interaction, thinking=True, context="Paste recipe text"):
+            await _add_text_and_reply(interaction, self.recipe_id, self.text_input.value)
+
+
+class PasteRecipeButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"recipe_paste:(?P<recipe_id>\d+)",
+):
+    """Fills in a saved recipe from pasted text. Also survives restarts."""
+
+    def __init__(self, recipe_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Paste recipe text",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"recipe_paste:{recipe_id}",
+            )
+        )
+        self.recipe_id = recipe_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["recipe_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await _open_modal(interaction, PasteRecipeModal(self.recipe_id), "Paste recipe text button")
+
+
+def _saved_recipe_message(recipe: dict) -> dict:
+    """Arguments for sending a saved recipe: its card, plus the buttons that apply to it."""
+    message = {"embed": _format_saved_recipe_embed(recipe)}
+    buttons = []
+    if _is_cut_off(recipe):
+        buttons.append(ShowFullRecipeButton(recipe["recipe_id"]))
+    if _is_incomplete(recipe):
+        buttons.append(PasteRecipeButton(recipe["recipe_id"]))
+    if buttons:
+        message["view"] = discord.ui.View(timeout=None)
+        for button in buttons:
+            message["view"].add_item(button)
+    return message
 
 
 def _format_recipe_list_embed(
@@ -448,25 +691,50 @@ class RecipeListView(discord.ui.View):
             self.add_item(next_button)
 
     async def _select_recipe(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer(ephemeral=self.ephemeral, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe detail selection expired before it could be deferred")
+        recipe_id = int(interaction.data["values"][0])
+        recipe = next(
+            (recipe for recipe in self.recipes if recipe.get("recipe_id") == recipe_id),
+            None,
+        )
+        if recipe:
+            try:
+                await interaction.response.send_message(
+                    **_saved_recipe_message(recipe),
+                    ephemeral=self.ephemeral,
+                )
+            except discord.NotFound:
+                logger.warning("Recipe detail selection expired before response")
+            except discord.HTTPException:
+                logger.exception("Failed to send recipe details from list selection")
             return
 
-        recipe_id = int(interaction.data["values"][0])
-        recipe = await asyncio.to_thread(self.cog.db.get_recipe, recipe_id)
-        if not recipe:
+        if not await _safe_defer(
+            interaction,
+            ephemeral=self.ephemeral,
+            thinking=True,
+            context="Recipe detail selection",
+        ):
+            return
+
+        try:
+            recipe = await asyncio.to_thread(self.cog.db.get_recipe, recipe_id)
+            if not recipe:
+                await interaction.followup.send(
+                    embed=EmbedFormatter.format_error(f"No saved recipe found for ID `{recipe_id}`."),
+                    ephemeral=True,
+                )
+                return
+
             await interaction.followup.send(
-                embed=EmbedFormatter.format_error(f"No saved recipe found for ID `{recipe_id}`."),
+                **_saved_recipe_message(recipe),
+                ephemeral=self.ephemeral,
+            )
+        except Exception:
+            logger.exception("Failed to open recipe details")
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_error("I could not open that recipe right now."),
                 ephemeral=True,
             )
-            return
-
-        await interaction.followup.send(
-            embed=_format_saved_recipe_embed(recipe),
-            ephemeral=self.ephemeral,
-        )
 
     async def _back(self, interaction: discord.Interaction):
         await self._change_page(interaction, self.page - 1)
@@ -475,10 +743,7 @@ class RecipeListView(discord.ui.View):
         await self._change_page(interaction, self.page + 1)
 
     async def _change_sort(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer()
-        except discord.NotFound:
-            logger.warning("Recipe sort interaction expired before it could be deferred")
+        if not await _safe_defer(interaction, context="Recipe sort interaction"):
             return
 
         await self.cog.update_recipe_list_message(
@@ -490,10 +755,7 @@ class RecipeListView(discord.ui.View):
         )
 
     async def _change_page(self, interaction: discord.Interaction, page: int):
-        try:
-            await interaction.response.defer()
-        except discord.NotFound:
-            logger.warning("Recipe pagination interaction expired before it could be deferred")
+        if not await _safe_defer(interaction, context="Recipe pagination interaction"):
             return
 
         await self.cog.update_recipe_list_message(
@@ -551,10 +813,12 @@ class RecipeRemoveView(discord.ui.View):
             self.add_item(next_button)
 
     async def _remove_selected(self, interaction: discord.Interaction):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove selection expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove selection",
+        ):
             return
 
         recipe_id = int(interaction.data["values"][0])
@@ -567,10 +831,12 @@ class RecipeRemoveView(discord.ui.View):
         await self._change_page(interaction, self.page + 1)
 
     async def _change_page(self, interaction: discord.Interaction, page: int):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove pagination expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove pagination",
+        ):
             return
 
         await self.cog.show_recipe_remove_list(interaction, page=page, sort=self.sort, edit=True)
@@ -591,9 +857,16 @@ class AddRecipeModal(discord.ui.Modal, title="Add a recipe"):
         required=False,
         max_length=120,
     )
+    text_input = discord.ui.TextInput(
+        label="Recipe text",
+        placeholder="Optional. Paste the caption or recipe if the link is a Facebook Share link.",
+        required=False,
+        max_length=4000,
+        style=discord.TextStyle.paragraph,
+    )
     notes_input = discord.ui.TextInput(
         label="Notes",
-        placeholder="Optional ingredients, comments, or what looked good",
+        placeholder="Optional comments, or what looked good",
         required=False,
         max_length=1000,
         style=discord.TextStyle.paragraph,
@@ -604,49 +877,19 @@ class AddRecipeModal(discord.ui.Modal, title="Add a recipe"):
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="Add recipe modal"):
+            return
         await self.cog.handle_recipe_submission(
             interaction,
             title=str(self.title_input.value).strip() or None,
             url=str(self.url_input.value).strip() or None,
             notes=str(self.notes_input.value).strip() or None,
+            text=str(self.text_input.value).strip() or None,
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         logger.error(
             "Discord UI error in AddRecipeModal",
-            exc_info=(type(error), error, error.__traceback__),
-        )
-
-
-class RemoveRecipeModal(discord.ui.Modal, title="Remove a recipe"):
-    """Modal for removing a saved recipe by ID."""
-
-    recipe_id_input = discord.ui.TextInput(
-        label="Recipe ID",
-        placeholder="Use /recipe list or See Recipes to find the ID",
-        required=True,
-        max_length=12,
-    )
-
-    def __init__(self, cog: "RecipeCommandsCog"):
-        super().__init__()
-        self.cog = cog
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        raw_recipe_id = str(self.recipe_id_input.value).strip().lstrip("#")
-        if not raw_recipe_id.isdigit():
-            await interaction.followup.send(
-                embed=EmbedFormatter.format_error("Recipe ID must be a number, like `12` or `#12`."),
-                ephemeral=True,
-            )
-            return
-        await self.cog.remove_recipe_by_id(interaction, int(raw_recipe_id), ephemeral=True)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(
-            "Discord UI error in RemoveRecipeModal",
             exc_info=(type(error), error, error.__traceback__),
         )
 
@@ -664,10 +907,7 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:add_recipe",
     )
     async def add_recipe_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.send_modal(AddRecipeModal(self.cog))
-        except discord.NotFound:
-            logger.warning("Recipe panel interaction expired before modal could be opened")
+        await _open_modal(interaction, AddRecipeModal(self.cog), "Add Recipe button")
 
     @discord.ui.button(
         label="See Recipes",
@@ -675,10 +915,12 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:list_recipes",
     )
     async def list_recipes_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe list interaction expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe list interaction",
+        ):
             return
         await self.cog.show_recipe_list(interaction, page=1, ephemeral=True)
 
@@ -688,10 +930,12 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:remove_recipe",
     )
     async def remove_recipe_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-        except discord.NotFound:
-            logger.warning("Recipe remove interaction expired before it could be deferred")
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="Recipe remove interaction",
+        ):
             return
         await self.cog.show_recipe_remove_list(interaction, page=1)
 
@@ -709,6 +953,7 @@ class RecipeCommandsCog(commands.Cog):
         self.db = DatabaseBridge()
         self._recipes_schema_ready = False
         self.bot.add_view(RecipePanelView(self))
+        self.bot.add_dynamic_items(ShowFullRecipeButton, PasteRecipeButton)
 
     async def ensure_recipes_ready(self) -> bool:
         """Ensure recipe persistence exists without blocking interaction ACKs."""
@@ -730,7 +975,7 @@ class RecipeCommandsCog(commands.Cog):
         )
         embed.add_field(
             name="How It Saves",
-            value="YouTube descriptions are inspected automatically. Saved recipes can be viewed, edited, or removed later.",
+            value="Recipes are read automatically from YouTube, TikTok, Facebook, and recipe sites. Saved recipes can be viewed, edited, or removed later.",
             inline=False,
         )
         embed.set_footer(text="Pin this message in #recipes so it is easy to find.")
@@ -780,8 +1025,36 @@ class RecipeCommandsCog(commands.Cog):
         title: str | None = None,
         notes: str | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe add"):
+            return
         await self.handle_recipe_submission(interaction, title=title, url=url, notes=notes)
+
+    async def _load_page(self, page: int, query: str | None, sort: str) -> tuple:
+        """Return (total, recipes, page, total_pages), clamping page to the valid range."""
+        page = max(page, 1)
+        while True:
+            total, recipes = await asyncio.to_thread(
+                self.db.get_recipes, PAGE_SIZE, (page - 1) * PAGE_SIZE, query, sort
+            )
+            total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+            if page <= total_pages:
+                return total, recipes, page, total_pages
+            page = total_pages
+
+    async def _build_recipe_list(self, page: int, query: str | None, sort: str, ephemeral: bool) -> tuple:
+        """Return the (embed, view) for one page of saved recipes."""
+        total, recipes, page, total_pages = await self._load_page(page, query, sort)
+        embed = _format_recipe_list_embed(recipes, total, page, query=query, sort=sort)
+        view = RecipeListView(
+            self,
+            recipes,
+            page=page,
+            total_pages=total_pages,
+            query=query,
+            sort=sort,
+            ephemeral=ephemeral,
+        )
+        return embed, view
 
     async def show_recipe_list(
         self,
@@ -797,25 +1070,7 @@ class RecipeCommandsCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        page = max(page, 1)
-        limit = 10
-        offset = (page - 1) * limit
-        total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, query, sort)
-        total_pages = max(1, (total + limit - 1) // limit)
-        if page > total_pages:
-            page = total_pages
-            offset = (page - 1) * limit
-            total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, query, sort)
-        embed = _format_recipe_list_embed(recipes, total, page, query=query, sort=sort)
-        view = RecipeListView(
-            self,
-            recipes,
-            page=page,
-            total_pages=total_pages,
-            query=query,
-            sort=sort,
-            ephemeral=ephemeral,
-        )
+        embed, view = await self._build_recipe_list(page, query, sort, ephemeral)
         await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
 
     async def update_recipe_list_message(
@@ -833,27 +1088,7 @@ class RecipeCommandsCog(commands.Cog):
                 view=None,
             )
             return
-
-        page = max(page, 1)
-        limit = 10
-        offset = (page - 1) * limit
-        total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, query, sort)
-        total_pages = max(1, (total + limit - 1) // limit)
-        if page > total_pages:
-            page = total_pages
-            offset = (page - 1) * limit
-            total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, query, sort)
-
-        embed = _format_recipe_list_embed(recipes, total, page, query=query, sort=sort)
-        view = RecipeListView(
-            self,
-            recipes,
-            page=page,
-            total_pages=total_pages,
-            query=query,
-            sort=sort,
-            ephemeral=ephemeral,
-        )
+        embed, view = await self._build_recipe_list(page, query, sort, ephemeral)
         await interaction.edit_original_response(embed=embed, view=view)
 
     async def show_recipe_remove_list(
@@ -872,15 +1107,7 @@ class RecipeCommandsCog(commands.Cog):
                 await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        page = max(page, 1)
-        limit = 10
-        offset = (page - 1) * limit
-        total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, None, sort)
-        total_pages = max(1, (total + limit - 1) // limit)
-        if page > total_pages:
-            page = total_pages
-            offset = (page - 1) * limit
-            total, recipes = await asyncio.to_thread(self.db.get_recipes, limit, offset, None, sort)
+        total, recipes, page, total_pages = await self._load_page(page, None, sort)
 
         embed = discord.Embed(
             title="Remove Recipe",
@@ -923,7 +1150,8 @@ class RecipeCommandsCog(commands.Cog):
         query: str | None = None,
         sort: app_commands.Choice[str] | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe list"):
+            return
         await self.show_recipe_list(
             interaction,
             page=page,
@@ -937,7 +1165,8 @@ class RecipeCommandsCog(commands.Cog):
     )
     @app_commands.describe(recipe_id="Recipe ID from /recipe list")
     async def view_recipe(self, interaction: discord.Interaction, recipe_id: int):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe view"):
+            return
         if not await self.ensure_recipes_ready():
             await interaction.followup.send(
                 embed=EmbedFormatter.format_error("Recipe storage is unavailable right now."),
@@ -951,7 +1180,7 @@ class RecipeCommandsCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(embed=_format_saved_recipe_embed(recipe))
+        await interaction.followup.send(**_saved_recipe_message(recipe))
 
     @recipe.command(
         name="edit",
@@ -978,7 +1207,8 @@ class RecipeCommandsCog(commands.Cog):
         notes: str | None = None,
         status: app_commands.Choice[str] | None = None,
     ):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe edit"):
+            return
         if not await self.ensure_recipes_ready():
             await interaction.followup.send(
                 embed=EmbedFormatter.format_error("Recipe storage is unavailable right now."),
@@ -1011,9 +1241,9 @@ class RecipeCommandsCog(commands.Cog):
             return
 
         recipe = await asyncio.to_thread(self.db.get_recipe, recipe_id)
-        embed = _format_saved_recipe_embed(recipe)
-        embed.add_field(name="Updated", value="Recipe changes saved.", inline=False)
-        await interaction.followup.send(embed=embed)
+        message = _saved_recipe_message(recipe)
+        message["embed"].add_field(name="Updated", value="Recipe changes saved.", inline=False)
+        await interaction.followup.send(**message)
 
     @recipe.command(
         name="remove",
@@ -1021,7 +1251,8 @@ class RecipeCommandsCog(commands.Cog):
     )
     @app_commands.describe(recipe_id="Recipe ID from /recipe list")
     async def remove_recipe(self, interaction: discord.Interaction, recipe_id: int):
-        await interaction.response.defer(thinking=True)
+        if not await _safe_defer(interaction, thinking=True, context="/recipe remove"):
+            return
         await self.remove_recipe_by_id(interaction, recipe_id)
 
     async def remove_recipe_by_id(
@@ -1051,12 +1282,52 @@ class RecipeCommandsCog(commands.Cog):
             ephemeral=ephemeral,
         )
 
+    async def _save_and_reply(
+        self, interaction: discord.Interaction, payload: dict, warnings: list, text: str | None = None
+    ):
+        """Save a recipe and show the saved version, or explain why it was not saved."""
+        result = await asyncio.to_thread(self.db.add_recipe, payload)
+        if not result.get("success"):
+            if result.get("duplicate_id"):
+                existing = await asyncio.to_thread(self.db.get_recipe, result["duplicate_id"])
+                if text and existing and _is_incomplete(existing):
+                    await _add_text_and_reply(interaction, result["duplicate_id"], text)
+                    return
+                embed = EmbedFormatter.format_info(
+                    "Already Saved",
+                    f"That source link is already saved as recipe `#{result['duplicate_id']}`. "
+                    f"Use `/recipe view {result['duplicate_id']}` to open it.",
+                )
+            else:
+                embed = EmbedFormatter.format_error(
+                    f"Could not save recipe: {result.get('error', 'unknown error')[:120]}"
+                )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        recipe = await asyncio.to_thread(self.db.get_recipe, result["recipe_id"])
+        message = _saved_recipe_message(recipe)
+        embed = message["embed"]
+        if warnings:
+            embed.add_field(
+                name="Extraction",
+                value=EmbedFormatter.truncate("\n".join(warnings[:2])),
+                inline=False,
+            )
+        embed.add_field(
+            name="Saved",
+            value=f"Use `/recipe view {recipe['recipe_id']}` to open it later.",
+            inline=False,
+        )
+        await interaction.followup.send(**message)
+
     async def handle_recipe_submission(
         self,
         interaction: discord.Interaction,
         title: str | None = None,
         url: str | None = None,
         notes: str | None = None,
+        text: str | None = None,
     ):
         """Process a recipe submission from either slash commands or modal input."""
         clean_title = title.strip() if title else None
@@ -1070,9 +1341,9 @@ class RecipeCommandsCog(commands.Cog):
             )
             return
 
-        if not clean_title and not clean_url and not clean_notes:
+        if not clean_title and not clean_url and not clean_notes and not text:
             await interaction.followup.send(
-                embed=EmbedFormatter.format_error("Add a recipe name, link, or note so I have something to save."),
+                embed=EmbedFormatter.format_error("Add a recipe name, link, text, or note so I have something to save."),
                 ephemeral=True,
             )
             return
@@ -1085,130 +1356,38 @@ class RecipeCommandsCog(commands.Cog):
                 )
                 return
 
+            added_by = interaction.user.display_name
+            warnings = []
             if clean_url and _is_youtube_url(clean_url):
                 extraction = await asyncio.to_thread(
-                    extract_youtube_recipe,
-                    clean_url,
-                    recipe_title=clean_title,
+                    extract_youtube_recipe, clean_url, recipe_title=clean_title
                 )
-                payload = _recipe_from_extraction(
-                    extraction,
-                    added_by=interaction.user.display_name,
-                    notes=clean_notes,
-                )
-                add_result = await asyncio.to_thread(self.db.add_recipe, payload)
-                if not add_result.get("success"):
-                    duplicate_id = add_result.get("duplicate_id")
-                    if duplicate_id:
-                        await interaction.followup.send(
-                            embed=EmbedFormatter.format_info(
-                                "Already Saved",
-                                f"That source link is already saved as recipe `#{duplicate_id}`."
-                            ),
-                            ephemeral=True,
-                        )
-                        return
-                    await interaction.followup.send(
-                        embed=EmbedFormatter.format_error(
-                            f"Could not save recipe: {add_result.get('error', 'unknown error')[:120]}"
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-
-                saved_recipe = await asyncio.to_thread(self.db.get_recipe, add_result["recipe_id"])
-                embed = _format_saved_recipe_embed(saved_recipe)
-                embed.add_field(
-                    name="Saved",
-                    value=f"Use `/recipe view {saved_recipe['recipe_id']}` to open it later.",
-                    inline=False,
-                )
-                await interaction.followup.send(embed=embed)
-                return
-
-            if clean_url and clean_url.lower().startswith(("http://", "https://")):
+                payload = _recipe_from_extraction(extraction, added_by=added_by, notes=clean_notes)
+            elif clean_url and (platform := social_platform(clean_url)):
                 extraction = await asyncio.to_thread(
-                    extract_recipe_site,
-                    clean_url,
-                    recipe_title=clean_title,
+                    extract_social_recipe, clean_url, recipe_title=clean_title
                 )
                 payload = _recipe_from_extraction(
-                    extraction,
-                    added_by=interaction.user.display_name,
-                    notes=clean_notes,
-                    source_type="website",
+                    extraction, added_by=added_by, notes=clean_notes, source_type=platform
                 )
-                add_result = await asyncio.to_thread(self.db.add_recipe, payload)
-                if not add_result.get("success"):
-                    duplicate_id = add_result.get("duplicate_id")
-                    if duplicate_id:
-                        await interaction.followup.send(
-                            embed=EmbedFormatter.format_info(
-                                "Already Saved",
-                                f"That source link is already saved as recipe `#{duplicate_id}`."
-                            ),
-                            ephemeral=True,
-                        )
-                        return
-                    await interaction.followup.send(
-                        embed=EmbedFormatter.format_error(
-                            f"Could not save recipe: {add_result.get('error', 'unknown error')[:120]}"
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-
-                saved_recipe = await asyncio.to_thread(self.db.get_recipe, add_result["recipe_id"])
-                embed = _format_saved_recipe_embed(saved_recipe)
-                if extraction.warnings:
-                    embed.add_field(
-                        name="Extraction",
-                        value=EmbedFormatter.truncate("\n".join(extraction.warnings[:2])),
-                        inline=False,
-                    )
-                embed.add_field(
-                    name="Saved",
-                    value=f"Use `/recipe view {saved_recipe['recipe_id']}` to open it later.",
-                    inline=False,
+                warnings = extraction.warnings
+            elif clean_url and clean_url.lower().startswith(("http://", "https://")):
+                extraction = await asyncio.to_thread(
+                    extract_recipe_site, clean_url, recipe_title=clean_title
                 )
-                await interaction.followup.send(embed=embed)
-                return
-
-            display_title = clean_title or "Recipe idea"
-            payload = _manual_recipe_payload(
-                display_title,
-                added_by=interaction.user.display_name,
-                url=clean_url,
-                notes=clean_notes,
-            )
-            add_result = await asyncio.to_thread(self.db.add_recipe, payload)
-            if not add_result.get("success"):
-                duplicate_id = add_result.get("duplicate_id")
-                if duplicate_id:
-                    await interaction.followup.send(
-                        embed=EmbedFormatter.format_info(
-                            "Already Saved",
-                            f"That source link is already saved as recipe `#{duplicate_id}`."
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-                await interaction.followup.send(
-                    embed=EmbedFormatter.format_error(
-                        f"Could not save recipe: {add_result.get('error', 'unknown error')[:120]}"
-                    ),
-                    ephemeral=True,
+                payload = _recipe_from_extraction(
+                    extraction, added_by=added_by, notes=clean_notes, source_type="website"
                 )
-                return
+                warnings = extraction.warnings
+            else:
+                payload = _manual_recipe_payload(
+                    clean_title or "Recipe idea", added_by=added_by, url=clean_url, notes=clean_notes
+                )
 
-            saved_recipe = await asyncio.to_thread(self.db.get_recipe, add_result["recipe_id"])
-            embed = _format_saved_recipe_embed(saved_recipe)
-            embed.add_field(
-                name="Saved",
-                value=f"Use `/recipe view {saved_recipe['recipe_id']}` to open it later.",
-                inline=False,
-            )
-            await interaction.followup.send(embed=embed)
+            if text:
+                payload.update(_merge_pasted_text(payload, text))
+                warnings = []
+            await self._save_and_reply(interaction, payload, warnings, text)
 
         except ValueError as exc:
             await interaction.followup.send(
@@ -1236,7 +1415,13 @@ class RecipeCommandsCog(commands.Cog):
         url: str,
         title: str | None = None,
     ):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await _safe_defer(
+            interaction,
+            ephemeral=True,
+            thinking=True,
+            context="/recipe inspect-youtube",
+        ):
+            return
 
         try:
             extraction = await asyncio.to_thread(

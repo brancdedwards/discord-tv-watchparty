@@ -1,376 +1,33 @@
 """
 Discord slash commands for wishlist management.
 """
-import discord
-from discord.ext import commands
-from discord import app_commands
-import logging
-import sys
 import asyncio
+import logging
 import random
-from pathlib import Path
 
-logger = logging.getLogger(__name__)
+import discord
+from discord import app_commands
+from discord.ext import commands
 
-# Add parent directory to path for imports
-SCRIPT_DIR = Path(__file__).parent.parent  # discord-tv-watchparty/
-PARENT_DIR = SCRIPT_DIR.parent  # GitHub/Data Science projects/
-
-# Add discord-tv-watchparty to path for local imports
-sys.path.insert(0, str(SCRIPT_DIR))
-
-# Import local utilities
+from config import USERS
 from utils.db_bridge import DatabaseBridge
 from utils.embed_formatter import EmbedFormatter
 from utils.imdb_search import search_imdb
-from config import USERS
+from views.wishlist_views import (
+    CONTENT_TYPE_LABELS,
+    LegacyWatchpartyPanelView,
+    PickTonightGenreView,
+    PickTonightTypeView,
+    RandomPickView,
+    SearchAgainView,
+    SearchResultsView,
+    WatchpartyPanelView,
+    WishlistPageView,
+)
 
-logger.info("Successfully imported search_imdb from local utils")
+logger = logging.getLogger(__name__)
 
-
-CONTENT_TYPE_LABELS = {
-    "all": "Movie or TV",
-    "movie": "Movie",
-    "tvSeries": "TV Show",
-}
-
-
-class SuggestTitleModal(discord.ui.Modal, title="Suggest something to watch"):
-    """Modal for entering a movie or show title from the watchparty panel."""
-
-    title_input = discord.ui.TextInput(
-        label="Show or movie title",
-        placeholder="The Bear, Arrival, Severance...",
-        max_length=120
-    )
-
-    def __init__(self, cog: "WishlistCommandsCog", content_type: str = "all"):
-        super().__init__()
-        self.cog = cog
-        self.content_type = content_type
-        label = CONTENT_TYPE_LABELS.get(content_type, "Movie or TV")
-        self.title_input.label = f"{label} title"
-
-    async def on_submit(self, interaction: discord.Interaction):
-        title = str(self.title_input.value).strip()
-        logger.info(f"Watchparty modal submitted by {interaction.user}: {title}")
-        try:
-            await interaction.response.send_message(
-                f"Searching {CONTENT_TYPE_LABELS.get(self.content_type, 'IMDb')} for **{title}**...",
-                ephemeral=True
-            )
-            await self.cog.search_and_show_results(
-                interaction,
-                title,
-                content_type=self.content_type,
-                ephemeral=True
-            )
-        except Exception:
-            logger.exception("Unhandled error in SuggestTitleModal.on_submit")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Something went wrong while searching. Brandon can check the bot logs.",
-                    ephemeral=True
-                )
-            else:
-                await interaction.followup.send(
-                    "Something went wrong while searching. Brandon can check the bot logs.",
-                    ephemeral=True
-                )
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(
-            "Discord UI error in SuggestTitleModal",
-            exc_info=(type(error), error, error.__traceback__)
-        )
-
-
-class RemoveTitleModal(discord.ui.Modal, title="Remove from wishlist"):
-    """Modal for entering a wishlist title to remove."""
-
-    title_input = discord.ui.TextInput(
-        label="Title to remove",
-        placeholder="Type part of the title",
-        max_length=120
-    )
-
-    def __init__(self, cog: "WishlistCommandsCog"):
-        super().__init__()
-        self.cog = cog
-
-    async def on_submit(self, interaction: discord.Interaction):
-        title = str(self.title_input.value).strip()
-        logger.info(f"Remove modal submitted by {interaction.user}: {title}")
-        try:
-            await interaction.response.send_message(
-                f"Looking for **{title}** on the shared list...",
-                ephemeral=True
-            )
-            await self.cog.remove_wishlist_by_title(interaction, title, ephemeral=True)
-        except Exception:
-            logger.exception("Unhandled error in RemoveTitleModal.on_submit")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Something went wrong while removing that idea. Brandon can check the bot logs.",
-                    ephemeral=True
-                )
-            else:
-                await interaction.followup.send(
-                    "Something went wrong while removing that idea. Brandon can check the bot logs.",
-                    ephemeral=True
-                )
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(
-            "Discord UI error in RemoveTitleModal",
-            exc_info=(type(error), error, error.__traceback__)
-        )
-
-
-class WatchpartyPanelView(discord.ui.View):
-    """Persistent button panel for non-technical watchparty use."""
-
-    def __init__(self, cog: "WishlistCommandsCog"):
-        super().__init__(timeout=None)
-        self.cog = cog
-
-    @discord.ui.button(
-        label="Suggest Movie",
-        style=discord.ButtonStyle.primary,
-        custom_id="watchparty_panel:suggest_movie"
-    )
-    async def suggest_movie_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SuggestTitleModal(self.cog, content_type="movie"))
-
-    @discord.ui.button(
-        label="Suggest TV",
-        style=discord.ButtonStyle.primary,
-        custom_id="watchparty_panel:suggest_tv"
-    )
-    async def suggest_tv_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SuggestTitleModal(self.cog, content_type="tvSeries"))
-
-    @discord.ui.button(
-        label="Suggest Anything",
-        style=discord.ButtonStyle.secondary,
-        custom_id="watchparty_panel:suggest_anything"
-    )
-    async def suggest_anything_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SuggestTitleModal(self.cog, content_type="all"))
-
-    @discord.ui.button(
-        label="See Wishlist",
-        style=discord.ButtonStyle.secondary,
-        custom_id="watchparty_panel:wishlist"
-    )
-    async def wishlist_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.cog._show_wishlist_page(interaction, page=1, ephemeral=True)
-
-    @discord.ui.button(
-        label="Pick Tonight",
-        style=discord.ButtonStyle.secondary,
-        custom_id="watchparty_panel:random"
-    )
-    async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.cog.show_pick_tonight_options(interaction, ephemeral=True)
-
-    @discord.ui.button(
-        label="Remove Idea",
-        style=discord.ButtonStyle.danger,
-        custom_id="watchparty_panel:remove"
-    )
-    async def remove_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(RemoveTitleModal(self.cog))
-
-
-class LegacyWatchpartyPanelView(discord.ui.View):
-    """Compatibility view for pinned panels posted before filters were added."""
-
-    def __init__(self, cog: "WishlistCommandsCog"):
-        super().__init__(timeout=None)
-        self.cog = cog
-
-    @discord.ui.button(
-        label="Suggest Something",
-        style=discord.ButtonStyle.primary,
-        custom_id="watchparty_panel:suggest"
-    )
-    async def legacy_suggest_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SuggestTitleModal(self.cog, content_type="all"))
-
-
-class SearchAgainView(discord.ui.View):
-    """Short-lived helper for trying another search with the same filter."""
-
-    def __init__(self, cog: "WishlistCommandsCog", content_type: str = "all"):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.content_type = content_type
-
-    @discord.ui.button(label="Search Again", style=discord.ButtonStyle.secondary, row=1)
-    async def search_again_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SuggestTitleModal(self.cog, content_type=self.content_type))
-
-
-class WishlistPageView(discord.ui.View):
-    """Actions shown under the shared wishlist."""
-
-    def __init__(
-        self,
-        cog: "WishlistCommandsCog",
-        page: int,
-        total_pages: int,
-        ephemeral: bool = False
-    ):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.page = page
-        self.total_pages = total_pages
-        self.ephemeral = ephemeral
-
-        if page > 1:
-            back_button = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, row=0)
-            back_button.callback = self._back
-            self.add_item(back_button)
-
-        if page < total_pages:
-            more_button = discord.ui.Button(label="More Ideas", style=discord.ButtonStyle.secondary, row=0)
-            more_button.callback = self._more
-            self.add_item(more_button)
-
-    async def _back(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog._show_wishlist_page(interaction, page=self.page - 1, ephemeral=self.ephemeral)
-
-    async def _more(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog._show_wishlist_page(interaction, page=self.page + 1, ephemeral=self.ephemeral)
-
-    @discord.ui.button(label="Pick Tonight", style=discord.ButtonStyle.primary, row=1)
-    async def pick_random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_tonight_options(interaction, ephemeral=self.ephemeral)
-
-    @discord.ui.button(label="Remove Idea", style=discord.ButtonStyle.danger, row=1)
-    async def remove_idea_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(RemoveTitleModal(self.cog))
-
-
-class RandomPickView(discord.ui.View):
-    """Actions shown under a random watchparty pick."""
-
-    def __init__(
-        self,
-        cog: "WishlistCommandsCog",
-        content_type: str = "all",
-        genre: str = None,
-        ephemeral: bool = False
-    ):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.content_type = content_type
-        self.genre = genre
-        self.ephemeral = ephemeral
-
-    @discord.ui.button(label="Try Another", style=discord.ButtonStyle.secondary)
-    async def try_another_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.pick_tonight(
-            interaction,
-            content_type=self.content_type,
-            genre=self.genre,
-            ephemeral=self.ephemeral
-        )
-
-    @discord.ui.button(label="See Wishlist", style=discord.ButtonStyle.secondary)
-    async def see_wishlist_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog._show_wishlist_page(interaction, page=1, ephemeral=self.ephemeral)
-
-    @discord.ui.button(label="Change Filters", style=discord.ButtonStyle.secondary)
-    async def change_filters_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_tonight_options(interaction, ephemeral=self.ephemeral)
-
-
-class PickTonightTypeView(discord.ui.View):
-    """First step in the Pick Tonight workflow."""
-
-    def __init__(self, cog: "WishlistCommandsCog", ephemeral: bool = False):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.ephemeral = ephemeral
-
-    @discord.ui.button(label="Movies", style=discord.ButtonStyle.primary)
-    async def movies_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_genre_options(interaction, content_type="movie", ephemeral=self.ephemeral)
-
-    @discord.ui.button(label="TV Shows", style=discord.ButtonStyle.primary)
-    async def tv_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_genre_options(interaction, content_type="tvSeries", ephemeral=self.ephemeral)
-
-    @discord.ui.button(label="Anything", style=discord.ButtonStyle.secondary)
-    async def anything_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_genre_options(interaction, content_type="all", ephemeral=self.ephemeral)
-
-
-class PickTonightGenreView(discord.ui.View):
-    """Second step in the Pick Tonight workflow."""
-
-    def __init__(
-        self,
-        cog: "WishlistCommandsCog",
-        content_type: str,
-        genres: list,
-        ephemeral: bool = False
-    ):
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.content_type = content_type
-        self.ephemeral = ephemeral
-
-        surprise_button = discord.ui.Button(label="Surprise Me", style=discord.ButtonStyle.primary, row=0)
-        surprise_button.callback = self._surprise
-        self.add_item(surprise_button)
-
-        for index, genre in enumerate(genres[:4]):
-            button = discord.ui.Button(label=genre[:80], style=discord.ButtonStyle.secondary, row=0)
-            button.callback = self._genre_callback(genre)
-            self.add_item(button)
-
-        back_button = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, row=1)
-        back_button.callback = self._back
-        self.add_item(back_button)
-
-    async def _surprise(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.pick_tonight(
-            interaction,
-            content_type=self.content_type,
-            genre=None,
-            ephemeral=self.ephemeral
-        )
-
-    def _genre_callback(self, genre: str):
-        async def callback(interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=self.ephemeral)
-            await self.cog.pick_tonight(
-                interaction,
-                content_type=self.content_type,
-                genre=genre,
-                ephemeral=self.ephemeral
-            )
-
-        return callback
-
-    async def _back(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=self.ephemeral)
-        await self.cog.show_pick_tonight_options(interaction, ephemeral=self.ephemeral)
+SEARCH_PAGE_SIZE = 3
 
 
 class WishlistCommandsCog(commands.Cog):
@@ -379,6 +36,7 @@ class WishlistCommandsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.db = DatabaseBridge()
+        self._add_lock = asyncio.Lock()  # stops a double-click adding a title twice
         self.bot.add_view(WatchpartyPanelView(self))
         self.bot.add_view(LegacyWatchpartyPanelView(self))
 
@@ -444,15 +102,6 @@ class WishlistCommandsCog(commands.Cog):
             )
             return
 
-        if not search_imdb:
-            await interaction.followup.send(
-                embed=EmbedFormatter.format_error(
-                    "Search is unavailable right now. Brandon can check the bot logs."
-                ),
-                ephemeral=ephemeral
-            )
-            return
-
         logger.info(f"{interaction.user.name} searching IMDb to add to wishlist: {title}")
 
         try:
@@ -493,7 +142,7 @@ class WishlistCommandsCog(commands.Cog):
             return
 
         results.sort(key=lambda result: self._search_result_sort_key(result, title))
-        await self._show_search_results_paginated(
+        await self.show_search_results(
             interaction,
             title,
             results,
@@ -549,182 +198,114 @@ class WishlistCommandsCog(commands.Cog):
             except:
                 pass
 
-    async def _show_search_results_paginated(
+    async def show_search_results(
         self,
         interaction: discord.Interaction,
         title: str,
         results: list,
         content_type: str = "all",
-        ephemeral: bool = False
+        ephemeral: bool = False,
+        page: int = 1
     ):
-        """Show paginated search results with buttons."""
-        page_size = 3
-        total_pages = (len(results) + page_size - 1) // page_size
-        current_message = None
+        """Show one page of search results with a button to add each."""
+        total_pages = (len(results) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE
+        start = (page - 1) * SEARCH_PAGE_SIZE
 
-        async def show_page(page: int):
-            nonlocal current_message
-            if page < 1 or page > total_pages:
-                page = 1
+        embeds = [discord.Embed(
+            title=f"Search Results for '{title}'",
+            color=discord.Color.purple(),
+            description=f"{CONTENT_TYPE_LABELS.get(content_type, 'Movie or TV')} • Page {page}/{total_pages} • Total: {len(results)}"
+        )]
+        entries = []
+        for number, result in enumerate(results[start:start + SEARCH_PAGE_SIZE], start + 1):
+            already_added = await asyncio.to_thread(self.db.wishlist_item_exists, result.get("imdb_id", ""))
+            embeds.append(self._format_search_result_embed(number, result, already_added))
+            label = self._format_result_button_label(
+                number,
+                self._normalize_result_content_type(result),
+                result.get("title", "Unknown"),
+                result.get("year", ""),
+                already_added
+            )
+            entries.append((label, result, already_added))
 
-            start = (page - 1) * page_size
-            end = start + page_size
-            page_results = results[start:end]
+        view = SearchResultsView(
+            self, title, results, page, total_pages, entries,
+            content_type=content_type, ephemeral=ephemeral
+        )
+        await interaction.followup.send(embeds=embeds, view=view, ephemeral=ephemeral)
 
-            # Create header embed
-            header_embed = discord.Embed(
-                title=f"Search Results for '{title}'",
-                color=discord.Color.purple(),
-                description=f"{CONTENT_TYPE_LABELS.get(content_type, 'Movie or TV')} • Page {page}/{total_pages} • Total: {len(results)}"
+    def _format_search_result_embed(self, number: int, result: dict, already_added: bool) -> discord.Embed:
+        content_type = self._normalize_result_content_type(result)
+        embed = discord.Embed(
+            title=f"{number}. {self._result_type_label(content_type)} · {result.get('title', 'Unknown')}",
+            color=discord.Color.blurple(),
+            description=self._format_search_result_description(result, content_type, already_added)
+        )
+        poster_url = result.get("poster_url")
+        if poster_url and poster_url.startswith("http"):
+            embed.set_image(url=poster_url)
+        return embed
+
+    async def add_search_result(self, interaction: discord.Interaction, result: dict, ephemeral: bool = False):
+        """Add a search result to the wishlist and scrape queue. The interaction must already be deferred."""
+        imdb_id = result.get("imdb_id", "")
+        title = result.get("title", "Unknown")
+        content_type = self._normalize_result_content_type(result)
+        rating = result.get("rating")
+        user_name = self.get_user_name(interaction.user.id)
+
+        async with self._add_lock:
+            already_added = await asyncio.to_thread(self.db.wishlist_item_exists, imdb_id)
+            success = not already_added and await asyncio.to_thread(
+                self.db.add_to_wishlist, imdb_id, title, content_type, user_name, rating
             )
 
-            embeds = [header_embed]
+        if already_added:
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_info(
+                    "Already on the List",
+                    f"**{title}** is already on the shared list."
+                ),
+                ephemeral=ephemeral
+            )
+            return
 
-            # Create buttons view for this page
-            class PageResultsView(discord.ui.View):
-                def __init__(self):
-                    super().__init__(timeout=300)
+        if not success:
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_error("I could not save that idea. Try again in a moment."),
+                ephemeral=ephemeral
+            )
+            return
 
-            view = PageResultsView()
-
-            # Create embeds and buttons for each result on this page
-            for page_idx, result in enumerate(page_results, 1):
-                result_num = start + page_idx
-                imdb_id = result.get("imdb_id", "")
-                title_text = result.get("title", "Unknown")
-                year = result.get("year", "")
-
-                result_content_type = self._normalize_result_content_type(result)
-                poster_url = result.get("poster_url", "")
-                already_in_wishlist = self.db.wishlist_item_exists(imdb_id)
-
-                # Create embed for this result
-                type_label = self._result_type_label(result_content_type)
-                result_embed = discord.Embed(
-                    title=f"{result_num}. {type_label} · {title_text}",
-                    color=discord.Color.blurple(),
-                    description=self._format_search_result_description(
-                        result,
-                        result_content_type,
-                        already_in_wishlist
+        await asyncio.to_thread(
+            self.db.add_to_queue,
+            title=title,
+            content_type=content_type,
+            imdb_id=imdb_id,
+            year=self._parse_year(result.get("year")),
+            poster_url=result.get("poster_url"),
+            rating=rating
+        )
+        content_label = "TV series" if content_type == "tvSeries" else "movie"
+        await interaction.followup.send(
+            embed=EmbedFormatter.format_info(
+                "Added to Shared List",
+                f"**{title}** is on the shared list.\n\nAdded by {user_name} • {content_label}"
+            ),
+            ephemeral=ephemeral
+        )
+        if ephemeral and interaction.channel:
+            try:
+                await interaction.channel.send(
+                    embed=EmbedFormatter.format_info(
+                        "New Watchparty Idea",
+                        f"**{title}** was added by {user_name}."
                     )
                 )
-
-                # Add poster image
-                if poster_url and poster_url.startswith("http"):
-                    result_embed.set_image(url=poster_url)
-
-                embeds.append(result_embed)
-
-                # Create button for adding to wishlist
-                async def add_button_callback(btn_interaction: discord.Interaction, result_data=result):
-                    await btn_interaction.response.defer(ephemeral=ephemeral)
-                    imdb_id_sel = result_data.get("imdb_id", "")
-                    title_sel = result_data.get("title", "Unknown")
-
-                    content_type_sel = self._normalize_result_content_type(result_data)
-
-                    if self.db.wishlist_item_exists(imdb_id_sel):
-                        await btn_interaction.followup.send(
-                            embed=EmbedFormatter.format_info(
-                                "Already on the List",
-                                f"**{title_sel}** is already on the shared list."
-                            ),
-                            ephemeral=ephemeral
-                        )
-                        return
-
-                    user_name_btn = self.get_user_name(btn_interaction.user.id)
-                    rating_val = result_data.get("rating")
-                    success = self.db.add_to_wishlist(imdb_id_sel, title_sel, content_type_sel, user_name_btn, rating_val)
-
-                    if success:
-                        self.db.add_to_queue(
-                            title=title_sel,
-                            content_type=content_type_sel,
-                            imdb_id=imdb_id_sel,
-                            year=self._parse_year(result_data.get("year")),
-                            poster_url=result_data.get("poster_url"),
-                            rating=rating_val
-                        )
-                        content_label = "TV series" if content_type_sel == "tvSeries" else "movie"
-                        await btn_interaction.followup.send(
-                            embed=EmbedFormatter.format_info(
-                                "Added to Shared List",
-                                f"**{title_sel}** is on the shared list.\n\nAdded by {user_name_btn} • {content_label}"
-                            ),
-                            ephemeral=ephemeral
-                        )
-                        if ephemeral and btn_interaction.channel:
-                            try:
-                                await btn_interaction.channel.send(
-                                    embed=EmbedFormatter.format_info(
-                                        "New Watchparty Idea",
-                                        f"**{title_sel}** was added by {user_name_btn}."
-                                    )
-                                )
-                            except discord.HTTPException as e:
-                                logger.warning(f"Could not announce wishlist add: {e}")
-                        logger.info(f"Added '{title_sel}' to wishlist & queue by {user_name_btn}")
-                    else:
-                        await btn_interaction.followup.send(
-                            embed=EmbedFormatter.format_error("I could not save that idea. Try again in a moment."),
-                            ephemeral=ephemeral
-                        )
-
-                # Add button
-                button_label = self._format_result_button_label(
-                    result_num,
-                    result_content_type,
-                    title_text,
-                    year,
-                    already_in_wishlist
-                )
-                button = discord.ui.Button(
-                    label=button_label,
-                    style=discord.ButtonStyle.primary if not already_in_wishlist else discord.ButtonStyle.secondary,
-                    disabled=already_in_wishlist,
-                    row=0
-                )
-                if not already_in_wishlist:
-                    button.callback = add_button_callback
-                view.add_item(button)
-
-            # Add pagination buttons
-            async def search_again_callback(btn_interaction: discord.Interaction):
-                await btn_interaction.response.send_modal(SuggestTitleModal(self, content_type=content_type))
-
-            if total_pages > 1:
-                async def prev_callback(btn_interaction: discord.Interaction):
-                    await btn_interaction.response.defer(ephemeral=ephemeral)
-                    await show_page(page - 1)
-
-                async def next_callback(btn_interaction: discord.Interaction):
-                    await btn_interaction.response.defer(ephemeral=ephemeral)
-                    await show_page(page + 1)
-
-                if page > 1:
-                    prev_button = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary, row=1)
-                    prev_button.callback = prev_callback
-                    view.add_item(prev_button)
-
-                if page < total_pages:
-                    next_button = discord.ui.Button(label="More Results", style=discord.ButtonStyle.secondary, row=1)
-                    next_button.callback = next_callback
-                    view.add_item(next_button)
-
-            search_again_button = discord.ui.Button(label="Search Again", style=discord.ButtonStyle.secondary, row=1)
-            search_again_button.callback = search_again_callback
-            view.add_item(search_again_button)
-
-            # Send or edit message
-            if page == 1:
-                current_message = await interaction.followup.send(embeds=embeds, view=view, ephemeral=ephemeral)
-            else:
-                await interaction.followup.send(embeds=embeds, view=view, ephemeral=ephemeral)
-
-        # Show first page
-        await show_page(1)
+            except discord.HTTPException as e:
+                logger.warning(f"Could not announce wishlist add: {e}")
+        logger.info(f"Added '{title}' to wishlist & queue by {user_name}")
 
     @staticmethod
     def _normalize_result_content_type(result: dict) -> str:
@@ -902,7 +483,7 @@ class WishlistCommandsCog(commands.Cog):
         Called by both the command and pagination buttons.
         """
         try:
-            items = self.db.get_wishlist()
+            items = await asyncio.to_thread(self.db.get_wishlist)
 
             if not items:
                 await interaction.followup.send(
@@ -969,7 +550,7 @@ class WishlistCommandsCog(commands.Cog):
         ephemeral: bool = False
     ):
         """Start the Pick Tonight workflow."""
-        items = self.db.get_wishlist()
+        items = await asyncio.to_thread(self.db.get_wishlist)
         if not items:
             await interaction.followup.send(
                 embed=EmbedFormatter.format_info(
@@ -1005,7 +586,7 @@ class WishlistCommandsCog(commands.Cog):
         ephemeral: bool = False
     ):
         """Show genre choices for the selected Pick Tonight type."""
-        candidates = self._get_wishlist_candidates(content_type=content_type)
+        candidates = await asyncio.to_thread(self._get_wishlist_candidates, content_type=content_type)
         if not candidates:
             await interaction.followup.send(
                 embed=EmbedFormatter.format_info(
@@ -1017,7 +598,7 @@ class WishlistCommandsCog(commands.Cog):
             )
             return
 
-        genre_counts = self._get_genre_counts(candidates)
+        genre_counts = await asyncio.to_thread(self._get_genre_counts, candidates)
         top_genres = [
             genre
             for genre, _ in sorted(genre_counts.items(), key=lambda item: (-item[1], item[0]))[:4]
@@ -1062,7 +643,7 @@ class WishlistCommandsCog(commands.Cog):
     ):
         """Pick a title from the shared wishlist using optional type and genre filters."""
         try:
-            candidates = self._get_wishlist_candidates(content_type=content_type, genre=genre)
+            candidates = await asyncio.to_thread(self._get_wishlist_candidates, content_type=content_type, genre=genre)
             if not candidates:
                 await interaction.followup.send(
                     embed=EmbedFormatter.format_info(
@@ -1076,7 +657,7 @@ class WishlistCommandsCog(commands.Cog):
 
             selected_item = random.choice(candidates)
             if "genres" not in selected_item:
-                genres = self.db.get_genres(selected_item["imdb_id"])
+                genres = await asyncio.to_thread(self.db.get_genres, selected_item["imdb_id"])
                 if genres:
                     selected_item = dict(selected_item)
                     selected_item["genres"] = genres
@@ -1104,14 +685,6 @@ class WishlistCommandsCog(commands.Cog):
                 embed=EmbedFormatter.format_error(f"Error: {str(e)[:100]}"),
                 ephemeral=ephemeral
             )
-
-    async def show_random_suggestion(
-        self,
-        interaction: discord.Interaction,
-        ephemeral: bool = False
-    ):
-        """Compatibility wrapper for older random-pick callbacks."""
-        await self.pick_tonight(interaction, content_type="all", genre=None, ephemeral=ephemeral)
 
     @app_commands.command(
         name="remove-from-wishlist",
@@ -1146,7 +719,7 @@ class WishlistCommandsCog(commands.Cog):
             logger.info(f"{interaction.user.name} removing from wishlist: {title}")
 
             # Search in wishlist
-            wishlist = self.db.get_wishlist()
+            wishlist = await asyncio.to_thread(self.db.get_wishlist)
             matches = [item for item in wishlist if title.lower() in item['title'].lower()]
 
             if not matches:
@@ -1160,7 +733,7 @@ class WishlistCommandsCog(commands.Cog):
 
             if len(matches) == 1:
                 # Remove directly
-                success = self.db.remove_from_wishlist(matches[0]['imdb_id'])
+                success = await asyncio.to_thread(self.db.remove_from_wishlist, matches[0]['imdb_id'])
                 if success:
                     await interaction.followup.send(
                         embed=EmbedFormatter.format_info(
@@ -1201,7 +774,7 @@ class WishlistCommandsCog(commands.Cog):
             for i, item in enumerate(matches[:5], 1):
                 async def button_callback(btn_interaction: discord.Interaction, item_data=item):
                     await btn_interaction.response.defer(ephemeral=ephemeral)
-                    success = self.db.remove_from_wishlist(item_data['imdb_id'])
+                    success = await asyncio.to_thread(self.db.remove_from_wishlist, item_data['imdb_id'])
                     if success:
                         await btn_interaction.followup.send(
                             embed=EmbedFormatter.format_info(
