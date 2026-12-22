@@ -30,7 +30,10 @@ class FullRecipeTests(unittest.IsolatedAsyncioTestCase):
             (recipe(notes="n" * 1100), True),
             (recipe(ingredients=0, steps=0), False),
         ):
-            self.assertEqual("view" in rc._saved_recipe_message(saved), expected)
+            view = rc._saved_recipe_message(saved).get("view")
+            labels = [item.item.label for item in view.children] if view else []
+            self.assertEqual("Show full recipe" in labels, expected)
+            self.assertEqual("Paste recipe text" in labels, rc._is_incomplete(saved))
 
     async def test_full_view_loses_nothing(self):
         saved = recipe(40, 30, notes="last note")

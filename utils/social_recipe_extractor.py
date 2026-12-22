@@ -31,7 +31,7 @@ MAX_LINKS_TO_FOLLOW = 2
 
 NUMBER = r"(?:\d|[¼½¾⅓⅔⅛⅜⅝⅞])"
 UNIT = (
-    r"(?:cups?|tbsps?|tablespoons?|tsps?|teaspoons?|oz|ounces?|lbs?|pounds?|g|grams?|kg|ml|l|"
+    r"(?:cups?|tbsps?|tablespoons?|tsps?|teaspoons?|oz|ounces?|lbs?|pounds?|g|gr|grams?|kg|ml|l|"
     r"cloves?|cans?|sticks?|pinch|handful)"
 )
 AMOUNT_START = re.compile(rf"^{NUMBER}", re.IGNORECASE)
@@ -84,7 +84,7 @@ def extract_social_recipe(url: str, recipe_title: str | None = None) -> RecipeSi
         result.recipe_status = "video_only"
         result.warnings.append(
             f"{SITE_NAMES[platform]} did not share this post's caption, so I only saved the link. "
-            "Paste the recipe into the notes with `/recipe edit`."
+            "Copy the caption, then use **Paste recipe text** to add the recipe."
         )
         return result
 
@@ -209,16 +209,17 @@ def parse_caption(caption: str) -> tuple[list[str], list[str]]:
     steps: list[str] = []
     section = None  # "ingredients", "steps" or None
     guessed_steps = False  # in steps without having seen a heading or number
+    numbered_steps = False  # steps are numbered, so a bulleted amount starts another ingredient list
 
     for line in _caption_lines(caption):
         heading = INGREDIENT_HEADING.match(line)
         if heading and (heading.group(2) is not None or len(line.split()) <= 5):
-            section, guessed_steps = "ingredients", False
+            section, guessed_steps, numbered_steps = "ingredients", False, False
             ingredients.extend(_split_inline(heading.group(2) or ""))
             continue
         heading = STEP_HEADING.match(line)
         if heading:
-            section, guessed_steps = "steps", False
+            section, guessed_steps, numbered_steps = "steps", False, False
             if (heading.group(1) or "").strip():
                 steps.append(heading.group(1).strip())
             continue
@@ -226,7 +227,7 @@ def parse_caption(caption: str) -> tuple[list[str], list[str]]:
             continue
 
         if NUMBERED.match(line):
-            section, guessed_steps = "steps", False
+            section, guessed_steps, numbered_steps = "steps", False, True
             steps.append(NUMBERED.sub("", line).strip())
             continue
 
@@ -249,6 +250,8 @@ def parse_caption(caption: str) -> tuple[list[str], list[str]]:
                 section, guessed_steps = "steps", True  # prose after the list
         elif guessed_steps and words <= 12 and AMOUNT_WITH_UNIT.match(text):
             section, guessed_steps = "ingredients", False
+        elif numbered_steps and is_bullet and words <= 12 and AMOUNT_START.match(text):
+            section, numbered_steps = "ingredients", False  # e.g. "Filling" after the dough's steps
 
         if section == "ingredients":
             ingredients.append(text)
@@ -256,6 +259,20 @@ def parse_caption(caption: str) -> tuple[list[str], list[str]]:
             steps.append(text)
 
     return ingredients, steps
+
+
+def recipe_from_text(text: str) -> RecipeSiteExtraction:
+    """Read a recipe someone pasted, such as a caption or part of a web page."""
+    result = RecipeSiteExtraction(url="", description=text.strip())
+    result.ingredients, result.instructions = parse_caption(text)
+    if result.ingredients or result.instructions:
+        result.recipe_title = _caption_title(text)
+        if result.recipe_title and (
+            INGREDIENT_HEADING.match(result.recipe_title) or AMOUNT_START.match(result.recipe_title)
+        ):
+            result.recipe_title = None
+        result.tags = _tags(result)
+    return result
 
 
 def _caption_title(caption: str) -> str | None:
@@ -312,7 +329,7 @@ def _classify(result: RecipeSiteExtraction) -> None:
         if links:
             hint = f"The caption links to {links[0]}, but I could not read a recipe there."
         else:
-            hint = "The caption has no written recipe. Add ingredients or steps to the notes with `/recipe edit`."
+            hint = "The caption has no written recipe. If you have it, use **Paste recipe text** to add it."
         result.warnings.append(hint)
 
 

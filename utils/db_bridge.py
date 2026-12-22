@@ -726,8 +726,16 @@ class DatabaseBridge:
             return None
 
     @staticmethod
-    def update_recipe(recipe_id: int, title: str = None, notes: str = None, status: str = None) -> bool:
-        """Update basic editable recipe fields."""
+    def update_recipe(
+        recipe_id: int,
+        title: str = None,
+        notes: str = None,
+        status: str = None,
+        ingredients: list = None,
+        instructions: list = None,
+        tags: list = None,
+    ) -> bool:
+        """Update the given recipe fields and leave the rest alone."""
         updates = []
         params = []
         if title:
@@ -739,6 +747,10 @@ class DatabaseBridge:
         if status:
             updates.append("status = %s")
             params.append(status)
+        for column, values in (("ingredients", ingredients), ("instructions", instructions), ("tags", tags)):
+            if values:
+                updates.append(f"{column} = %s")
+                params.append(Json(values))
         if not updates:
             return False
 

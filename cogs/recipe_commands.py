@@ -16,7 +16,7 @@ from utils.embed_formatter import EmbedFormatter
 from utils.db_bridge import DatabaseBridge
 from utils.youtube_recipe_extractor import extract_youtube_recipe
 from utils.recipe_site_extractor import extract_recipe_site
-from utils.social_recipe_extractor import extract_social_recipe, social_platform
+from utils.social_recipe_extractor import extract_social_recipe, recipe_from_text, social_platform
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +61,16 @@ def _safe_embed_url(url: str | None) -> str | None:
     return None
 
 
+def _log_missed(interaction: discord.Interaction, context: str) -> None:
+    """Explain a click Discord would not let us answer, using its age to tell why."""
+    age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    if age < 2.5:
+        reason = "it was still fresh, so another copy of the bot may have answered first"
+    else:
+        reason = "it reached the bot too late"
+    logger.warning("%s could not be answered %.1fs after the click: %s", context, age, reason)
+
+
 async def _safe_defer(
     interaction: discord.Interaction,
     *,
@@ -74,14 +84,26 @@ async def _safe_defer(
         await interaction.response.defer(ephemeral=ephemeral, thinking=thinking)
         return True
     except discord.NotFound:
-        logger.warning("%s expired before it could be deferred", context)
+        _log_missed(interaction, context)
         return False
     except discord.HTTPException as exc:
         if getattr(exc, "code", None) == 40060:
-            logger.info("%s was already acknowledged", context)
-            return True
+            # This process had not answered yet (checked above), so another copy did.
+            _log_missed(interaction, context)
+            return False
         logger.exception("Failed to defer %s", context)
         return False
+
+
+async def _open_modal(interaction: discord.Interaction, modal: discord.ui.Modal, context: str) -> None:
+    try:
+        await interaction.response.send_modal(modal)
+    except discord.NotFound:
+        _log_missed(interaction, context)
+    except discord.HTTPException as exc:
+        if exc.code != 40060:
+            raise
+        _log_missed(interaction, context)
 
 
 def _recipe_next_step(extraction) -> str:
@@ -472,12 +494,99 @@ class ShowFullRecipeButton(
             await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+def _is_incomplete(recipe: dict) -> bool:
+    return not (recipe.get("ingredients") and recipe.get("instructions"))
+
+
+def _merge_pasted_text(recipe: dict, text: str) -> dict:
+    """Return the recipe fields that pasted text changes. Text that is not a recipe goes in the notes."""
+    pasted = recipe_from_text(text)
+    if not (pasted.ingredients or pasted.instructions):
+        return {"notes": "\n\n".join(filter(None, [recipe.get("notes"), text.strip()]))}
+
+    changes = {
+        "ingredients": pasted.ingredients or recipe.get("ingredients") or [],
+        "instructions": pasted.instructions or recipe.get("instructions") or [],
+        "tags": list(dict.fromkeys([*(recipe.get("tags") or []), *pasted.tags])),
+    }
+    changes["status"] = "partial_recipe" if _is_incomplete(changes) else "complete_recipe"
+    if pasted.recipe_title and recipe.get("title") in (None, "", "Recipe idea"):
+        changes["title"] = pasted.recipe_title
+    return changes
+
+
+async def _add_text_and_reply(interaction: discord.Interaction, recipe_id: int, text: str):
+    """Add pasted recipe text to a saved recipe and show the result."""
+    recipe = await asyncio.to_thread(DatabaseBridge.get_recipe, recipe_id)
+    changes = _merge_pasted_text(recipe, text) if recipe else {}
+    if not recipe or not await asyncio.to_thread(DatabaseBridge.update_recipe, recipe_id, **changes):
+        await interaction.followup.send(
+            embed=EmbedFormatter.format_error("I could not update that recipe. It may have been removed."),
+            ephemeral=True,
+        )
+        return
+    if "ingredients" in changes:
+        note = f"Added {len(changes['ingredients'])} ingredients and {len(changes['instructions'])} steps."
+    else:
+        note = "I could not find ingredients or steps in that text, so I added it to the notes."
+    message = _saved_recipe_message({**recipe, **changes})
+    message["embed"].add_field(name="Updated", value=note, inline=False)
+    await interaction.followup.send(**message)
+
+
+class PasteRecipeModal(discord.ui.Modal, title="Paste recipe text"):
+    text_input = discord.ui.TextInput(
+        label="Recipe text",
+        placeholder="Paste the caption or recipe. I will sort out the ingredients and steps.",
+        max_length=4000,
+        style=discord.TextStyle.paragraph,
+    )
+
+    def __init__(self, recipe_id: int):
+        super().__init__()
+        self.recipe_id = recipe_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await _safe_defer(interaction, thinking=True, context="Paste recipe text"):
+            await _add_text_and_reply(interaction, self.recipe_id, self.text_input.value)
+
+
+class PasteRecipeButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"recipe_paste:(?P<recipe_id>\d+)",
+):
+    """Fills in a saved recipe from pasted text. Also survives restarts."""
+
+    def __init__(self, recipe_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Paste recipe text",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"recipe_paste:{recipe_id}",
+            )
+        )
+        self.recipe_id = recipe_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["recipe_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await _open_modal(interaction, PasteRecipeModal(self.recipe_id), "Paste recipe text button")
+
+
 def _saved_recipe_message(recipe: dict) -> dict:
-    """Arguments for sending a saved recipe: its card, plus a button if the card is cut off."""
+    """Arguments for sending a saved recipe: its card, plus the buttons that apply to it."""
     message = {"embed": _format_saved_recipe_embed(recipe)}
+    buttons = []
     if _is_cut_off(recipe):
+        buttons.append(ShowFullRecipeButton(recipe["recipe_id"]))
+    if _is_incomplete(recipe):
+        buttons.append(PasteRecipeButton(recipe["recipe_id"]))
+    if buttons:
         message["view"] = discord.ui.View(timeout=None)
-        message["view"].add_item(ShowFullRecipeButton(recipe["recipe_id"]))
+        for button in buttons:
+            message["view"].add_item(button)
     return message
 
 
@@ -748,9 +857,16 @@ class AddRecipeModal(discord.ui.Modal, title="Add a recipe"):
         required=False,
         max_length=120,
     )
+    text_input = discord.ui.TextInput(
+        label="Recipe text",
+        placeholder="Optional. Paste the caption or recipe if the link is a Facebook Share link.",
+        required=False,
+        max_length=4000,
+        style=discord.TextStyle.paragraph,
+    )
     notes_input = discord.ui.TextInput(
         label="Notes",
-        placeholder="Optional ingredients, comments, or what looked good",
+        placeholder="Optional comments, or what looked good",
         required=False,
         max_length=1000,
         style=discord.TextStyle.paragraph,
@@ -768,6 +884,7 @@ class AddRecipeModal(discord.ui.Modal, title="Add a recipe"):
             title=str(self.title_input.value).strip() or None,
             url=str(self.url_input.value).strip() or None,
             notes=str(self.notes_input.value).strip() or None,
+            text=str(self.text_input.value).strip() or None,
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
@@ -790,10 +907,7 @@ class RecipePanelView(discord.ui.View):
         custom_id="recipe_panel:add_recipe",
     )
     async def add_recipe_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.send_modal(AddRecipeModal(self.cog))
-        except discord.NotFound:
-            logger.warning("Recipe panel interaction expired before modal could be opened")
+        await _open_modal(interaction, AddRecipeModal(self.cog), "Add Recipe button")
 
     @discord.ui.button(
         label="See Recipes",
@@ -839,7 +953,7 @@ class RecipeCommandsCog(commands.Cog):
         self.db = DatabaseBridge()
         self._recipes_schema_ready = False
         self.bot.add_view(RecipePanelView(self))
-        self.bot.add_dynamic_items(ShowFullRecipeButton)
+        self.bot.add_dynamic_items(ShowFullRecipeButton, PasteRecipeButton)
 
     async def ensure_recipes_ready(self) -> bool:
         """Ensure recipe persistence exists without blocking interaction ACKs."""
@@ -1168,14 +1282,21 @@ class RecipeCommandsCog(commands.Cog):
             ephemeral=ephemeral,
         )
 
-    async def _save_and_reply(self, interaction: discord.Interaction, payload: dict, warnings: list):
+    async def _save_and_reply(
+        self, interaction: discord.Interaction, payload: dict, warnings: list, text: str | None = None
+    ):
         """Save a recipe and show the saved version, or explain why it was not saved."""
         result = await asyncio.to_thread(self.db.add_recipe, payload)
         if not result.get("success"):
             if result.get("duplicate_id"):
+                existing = await asyncio.to_thread(self.db.get_recipe, result["duplicate_id"])
+                if text and existing and _is_incomplete(existing):
+                    await _add_text_and_reply(interaction, result["duplicate_id"], text)
+                    return
                 embed = EmbedFormatter.format_info(
                     "Already Saved",
-                    f"That source link is already saved as recipe `#{result['duplicate_id']}`.",
+                    f"That source link is already saved as recipe `#{result['duplicate_id']}`. "
+                    f"Use `/recipe view {result['duplicate_id']}` to open it.",
                 )
             else:
                 embed = EmbedFormatter.format_error(
@@ -1206,6 +1327,7 @@ class RecipeCommandsCog(commands.Cog):
         title: str | None = None,
         url: str | None = None,
         notes: str | None = None,
+        text: str | None = None,
     ):
         """Process a recipe submission from either slash commands or modal input."""
         clean_title = title.strip() if title else None
@@ -1219,9 +1341,9 @@ class RecipeCommandsCog(commands.Cog):
             )
             return
 
-        if not clean_title and not clean_url and not clean_notes:
+        if not clean_title and not clean_url and not clean_notes and not text:
             await interaction.followup.send(
-                embed=EmbedFormatter.format_error("Add a recipe name, link, or note so I have something to save."),
+                embed=EmbedFormatter.format_error("Add a recipe name, link, text, or note so I have something to save."),
                 ephemeral=True,
             )
             return
@@ -1262,7 +1384,10 @@ class RecipeCommandsCog(commands.Cog):
                     clean_title or "Recipe idea", added_by=added_by, url=clean_url, notes=clean_notes
                 )
 
-            await self._save_and_reply(interaction, payload, warnings)
+            if text:
+                payload.update(_merge_pasted_text(payload, text))
+                warnings = []
+            await self._save_and_reply(interaction, payload, warnings, text)
 
         except ValueError as exc:
             await interaction.followup.send(

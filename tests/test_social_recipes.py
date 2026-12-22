@@ -100,7 +100,7 @@ class ExtractTests(unittest.TestCase):
             with patch.object(social, "fetch_page", **page):
                 result = social.extract_social_recipe("https://fb.watch/x")
             self.assertEqual(result.recipe_status, "video_only")
-            self.assertIn("/recipe edit", result.warnings[0])
+            self.assertIn("Paste recipe text", result.warnings[0])
 
     def test_follows_recipe_link_but_not_social_links(self):
         linked = RecipeSiteExtraction(url="x", recipe_title="Soup", ingredients=["a"], instructions=["b"])

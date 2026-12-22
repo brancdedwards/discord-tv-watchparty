@@ -111,7 +111,10 @@ def extract_recipe_site(url: str, recipe_title: str | None = None) -> RecipeSite
     try:
         html = _http_get(clean_url)
     except Exception as exc:
-        result.warnings.append(f"Recipe page fetch failed: {exc}")
+        result.warnings.append(
+            f"That site would not let me read the page ({exc}). "
+            "Copy the recipe, then use **Paste recipe text** to add it."
+        )
         _classify(result)
         return result
 
