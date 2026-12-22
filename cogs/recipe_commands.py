@@ -21,6 +21,10 @@ from utils.social_recipe_extractor import extract_social_recipe, social_platform
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
+MAX_INGREDIENTS_SHOWN = 12
+MAX_STEPS_SHOWN = 6
+EMBED_FIELD_LIMIT = 1024
+FULL_RECIPE_PAGE_LENGTH = 4000  # Discord allows 4096 in an embed description
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -367,16 +371,15 @@ def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
             missing.append("steps")
         if missing:
             embed.add_field(name="Recipe Text", value=f"Missing: {', '.join(missing)}.", inline=False)
-    if recipe.get("ingredients"):
-        ingredients = "\n".join(f"- {item}" for item in recipe["ingredients"][:12])
-        if len(recipe["ingredients"]) > 12:
-            ingredients += f"\n...and {len(recipe['ingredients']) - 12} more"
-        embed.add_field(name="Ingredients", value=EmbedFormatter.truncate(ingredients), inline=False)
-    if recipe.get("instructions"):
-        steps = "\n".join(f"{idx}. {step}" for idx, step in enumerate(recipe["instructions"][:6], 1))
-        if len(recipe["instructions"]) > 6:
-            steps += f"\n...and {len(recipe['instructions']) - 6} more"
-        embed.add_field(name="Steps", value=EmbedFormatter.truncate(steps), inline=False)
+    for name, lines, limit in (
+        ("Ingredients", _ingredient_lines(recipe), MAX_INGREDIENTS_SHOWN),
+        ("Steps", _step_lines(recipe), MAX_STEPS_SHOWN),
+    ):
+        if lines:
+            text = "\n".join(lines[:limit])
+            if len(lines) > limit:
+                text += f"\n...and {len(lines) - limit} more"
+            embed.add_field(name=name, value=EmbedFormatter.truncate(text), inline=False)
     if recipe.get("source_links"):
         links = "\n".join(recipe["source_links"][:3])
         if len(recipe["source_links"]) > 3:
@@ -384,6 +387,98 @@ def _format_saved_recipe_embed(recipe: dict) -> discord.Embed:
         embed.add_field(name="Links", value=EmbedFormatter.truncate(links, 700), inline=False)
     embed.set_footer(text=f"Added by {recipe.get('added_by') or 'Unknown'}")
     return embed
+
+
+def _ingredient_lines(recipe: dict) -> list[str]:
+    return [f"- {item}" for item in recipe.get("ingredients") or []]
+
+
+def _step_lines(recipe: dict) -> list[str]:
+    return [f"{index}. {step}" for index, step in enumerate(recipe.get("instructions") or [], 1)]
+
+
+def _is_cut_off(recipe: dict) -> bool:
+    """True when the saved-recipe card cannot show the whole recipe."""
+    ingredients, steps = _ingredient_lines(recipe), _step_lines(recipe)
+    return (
+        len(ingredients) > MAX_INGREDIENTS_SHOWN
+        or len(steps) > MAX_STEPS_SHOWN
+        or any(
+            len(text) > EMBED_FIELD_LIMIT
+            for text in ("\n".join(ingredients), "\n".join(steps), recipe.get("notes") or "")
+        )
+    )
+
+
+def _full_recipe_embeds(recipe: dict) -> list[discord.Embed]:
+    """The whole recipe, split over as many embeds as Discord's size limit needs."""
+    lines = []
+    for heading, section in (
+        ("Ingredients", _ingredient_lines(recipe)),
+        ("Steps", _step_lines(recipe)),
+        ("Notes", (recipe.get("notes") or "").splitlines()),
+    ):
+        if section:
+            lines += [f"**{heading}**", *section, ""]
+
+    pages = [""]
+    for line in lines:
+        for start in range(0, max(len(line), 1), FULL_RECIPE_PAGE_LENGTH):
+            part = line[start:start + FULL_RECIPE_PAGE_LENGTH]
+            if len(pages[-1]) + len(part) + 1 > FULL_RECIPE_PAGE_LENGTH:
+                pages.append("")
+            pages[-1] += part + "\n"
+
+    embeds = [
+        discord.Embed(description=page.strip(), color=_recipe_color(recipe.get("status")))
+        for page in pages if page.strip()
+    ] or [discord.Embed(description="No ingredients or steps saved yet.")]
+    embeds[0].title = _safe_embed_title(recipe.get("title"))
+    embeds[0].url = _safe_embed_url(recipe.get("source_url"))
+    return embeds
+
+
+class ShowFullRecipeButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"recipe_full:(?P<recipe_id>\d+)",
+):
+    """Shows the whole recipe privately. The ID is in the button, so it survives restarts."""
+
+    def __init__(self, recipe_id: int):
+        super().__init__(
+            discord.ui.Button(
+                label="Show full recipe",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"recipe_full:{recipe_id}",
+            )
+        )
+        self.recipe_id = recipe_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["recipe_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _safe_defer(interaction, ephemeral=True, thinking=True, context="Show full recipe"):
+            return
+        recipe = await asyncio.to_thread(DatabaseBridge.get_recipe, self.recipe_id)
+        if not recipe:
+            await interaction.followup.send(
+                embed=EmbedFormatter.format_error("I could not open that recipe. It may have been removed."),
+                ephemeral=True,
+            )
+            return
+        for embed in _full_recipe_embeds(recipe):
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+def _saved_recipe_message(recipe: dict) -> dict:
+    """Arguments for sending a saved recipe: its card, plus a button if the card is cut off."""
+    message = {"embed": _format_saved_recipe_embed(recipe)}
+    if _is_cut_off(recipe):
+        message["view"] = discord.ui.View(timeout=None)
+        message["view"].add_item(ShowFullRecipeButton(recipe["recipe_id"]))
+    return message
 
 
 def _format_recipe_list_embed(
@@ -495,7 +590,7 @@ class RecipeListView(discord.ui.View):
         if recipe:
             try:
                 await interaction.response.send_message(
-                    embed=_format_saved_recipe_embed(recipe),
+                    **_saved_recipe_message(recipe),
                     ephemeral=self.ephemeral,
                 )
             except discord.NotFound:
@@ -522,7 +617,7 @@ class RecipeListView(discord.ui.View):
                 return
 
             await interaction.followup.send(
-                embed=_format_saved_recipe_embed(recipe),
+                **_saved_recipe_message(recipe),
                 ephemeral=self.ephemeral,
             )
         except Exception:
@@ -744,6 +839,7 @@ class RecipeCommandsCog(commands.Cog):
         self.db = DatabaseBridge()
         self._recipes_schema_ready = False
         self.bot.add_view(RecipePanelView(self))
+        self.bot.add_dynamic_items(ShowFullRecipeButton)
 
     async def ensure_recipes_ready(self) -> bool:
         """Ensure recipe persistence exists without blocking interaction ACKs."""
@@ -970,7 +1066,7 @@ class RecipeCommandsCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(embed=_format_saved_recipe_embed(recipe))
+        await interaction.followup.send(**_saved_recipe_message(recipe))
 
     @recipe.command(
         name="edit",
@@ -1031,9 +1127,9 @@ class RecipeCommandsCog(commands.Cog):
             return
 
         recipe = await asyncio.to_thread(self.db.get_recipe, recipe_id)
-        embed = _format_saved_recipe_embed(recipe)
-        embed.add_field(name="Updated", value="Recipe changes saved.", inline=False)
-        await interaction.followup.send(embed=embed)
+        message = _saved_recipe_message(recipe)
+        message["embed"].add_field(name="Updated", value="Recipe changes saved.", inline=False)
+        await interaction.followup.send(**message)
 
     @recipe.command(
         name="remove",
@@ -1089,7 +1185,8 @@ class RecipeCommandsCog(commands.Cog):
             return
 
         recipe = await asyncio.to_thread(self.db.get_recipe, result["recipe_id"])
-        embed = _format_saved_recipe_embed(recipe)
+        message = _saved_recipe_message(recipe)
+        embed = message["embed"]
         if warnings:
             embed.add_field(
                 name="Extraction",
@@ -1101,7 +1198,7 @@ class RecipeCommandsCog(commands.Cog):
             value=f"Use `/recipe view {recipe['recipe_id']}` to open it later.",
             inline=False,
         )
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(**message)
 
     async def handle_recipe_submission(
         self,
