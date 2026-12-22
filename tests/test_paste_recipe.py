@@ -9,6 +9,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test")
 import discord
 
 from cogs import recipe_commands as rc
+from utils.recipe_site_extractor import FetchError, extract_recipe_site, title_from_url
 from utils.social_recipe_extractor import parse_caption
 
 TEXT = "Garlic Pasta\nIngredients:\n- 1 lb pasta\n- 4 cloves garlic\nInstructions:\n1. Boil the pasta\n2. Fry the garlic"
@@ -42,6 +43,43 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(changes["ingredients"], ["1 cup flour", "2 eggs"])
         self.assertEqual(changes["instructions"], ["Mix the flour and eggs together.", "Bake for 20 minutes."])
         self.assertNotIn("title", changes)
+
+
+    def test_clutter_from_a_recipe_page_is_left_out(self):
+        ingredients, steps = parse_caption(
+            "Ingredients\nCook Mode (Keep screen awake)\n1/2x\n1x\n2x\nOriginal recipe (1X) yields 8 servings\n"
+            "1 ½ pounds beef\n2 tablespoons oil\nsalt to taste\nLocal Offers\nDirections\n"
+            "Preheat the oven to 450 degrees F.\nDotdash Meredith Food Studios\nBake until the cheese melts.\n"
+            "I Made It\nNutrition Facts (per serving)\n345 Calories\n20g Fat"
+        )
+        self.assertEqual(ingredients, ["1 ½ pounds beef", "2 tablespoons oil", "salt to taste"])
+        self.assertEqual(steps, ["Preheat the oven to 450 degrees F.", "Bake until the cheese melts."])
+
+
+class BlockedSiteTests(unittest.TestCase):
+    def test_title_from_url(self):
+        for url, expected in (
+            ("https://www.allrecipes.com/beef-quesabirria-pizza-recipe-11996000", "Beef Quesabirria Pizza"),
+            ("https://www.allrecipes.com/recipe/21014/good-old-fashioned-pancakes/", "Good Old Fashioned Pancakes"),
+            ("https://example.com/2024/05/lemon_cake.html", "Lemon Cake"),
+            ("https://example.com/?p=12", None),
+            ("https://www.facebook.com/share/v/1DfGEy2Y4j/", None),
+            (None, None),
+        ):
+            self.assertEqual(title_from_url(url), expected)
+
+    def test_blocked_page_gets_a_title_and_says_what_to_do(self):
+        url = "https://www.allrecipes.com/beef-quesabirria-pizza-recipe-11996000"
+        with patch("utils.recipe_site_extractor.fetch_page", side_effect=FetchError("HTTP 403", url)):
+            result = extract_recipe_site(url)
+            named = extract_recipe_site(url, recipe_title="Pizza Night")
+        self.assertEqual((result.recipe_title, named.recipe_title), ("Beef Quesabirria Pizza", "Pizza Night"))
+        self.assertIn("allrecipes.com blocks bots", result.warnings[0])
+        self.assertIn("Paste recipe text", result.warnings[0])
+
+    def test_pasting_names_an_untitled_recipe_from_its_link(self):
+        saved = {"title": "Recipe idea", "source_url": "https://www.allrecipes.com/beef-quesabirria-pizza-recipe-11996000"}
+        self.assertEqual(rc._merge_pasted_text(saved, SITE_TEXT)["title"], "Beef Quesabirria Pizza")
 
 
 class PasteTests(unittest.IsolatedAsyncioTestCase):

@@ -15,7 +15,7 @@ from discord.ext import commands
 from utils.embed_formatter import EmbedFormatter
 from utils.db_bridge import DatabaseBridge
 from utils.youtube_recipe_extractor import extract_youtube_recipe
-from utils.recipe_site_extractor import extract_recipe_site
+from utils.recipe_site_extractor import extract_recipe_site, title_from_url
 from utils.social_recipe_extractor import extract_social_recipe, recipe_from_text, social_platform
 
 logger = logging.getLogger(__name__)
@@ -510,8 +510,9 @@ def _merge_pasted_text(recipe: dict, text: str) -> dict:
         "tags": list(dict.fromkeys([*(recipe.get("tags") or []), *pasted.tags])),
     }
     changes["status"] = "partial_recipe" if _is_incomplete(changes) else "complete_recipe"
-    if pasted.recipe_title and recipe.get("title") in (None, "", "Recipe idea"):
-        changes["title"] = pasted.recipe_title
+    title = pasted.recipe_title or title_from_url(recipe.get("source_url"))
+    if title and recipe.get("title") in (None, "", "Recipe idea"):
+        changes["title"] = title
     return changes
 
 

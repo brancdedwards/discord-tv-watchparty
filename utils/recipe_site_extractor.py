@@ -14,13 +14,16 @@ from html.parser import HTMLParser
 import argparse
 import ipaddress
 import json
+import logging
 import re
 import socket
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+
+logger = logging.getLogger(__name__)
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -111,9 +114,16 @@ def extract_recipe_site(url: str, recipe_title: str | None = None) -> RecipeSite
     try:
         html = _http_get(clean_url)
     except Exception as exc:
+        logger.info(f"Could not read {clean_url}: {exc}")
+        result.recipe_title = recipe_title or title_from_url(clean_url)
+        reason = (
+            f"{_site_name(clean_url)} blocks bots from reading its recipes."
+            if str(exc) in ("HTTP 401", "HTTP 403", "HTTP 429")
+            else f"I could not open that page ({exc})."
+        )
         result.warnings.append(
-            f"That site would not let me read the page ({exc}). "
-            "Copy the recipe, then use **Paste recipe text** to add it."
+            f"{reason} Open the link, copy from the ingredients to the last step, "
+            "then use **Paste recipe text**."
         )
         _classify(result)
         return result
@@ -318,6 +328,17 @@ def _classify(result: RecipeSiteExtraction) -> None:
     else:
         result.recipe_status = "idea_saved"
         result.confidence = "low"
+
+
+def title_from_url(url: str | None) -> str | None:
+    """Guess a title from a link, e.g. ".../beef-pizza-recipe-123" gives "Beef Pizza"."""
+    for part in reversed(unquote(urlparse(url or "").path).split("/")):
+        words = [word for word in re.split(r"[-_]+", re.sub(r"\.\w+$", "", part)) if word]
+        while words and (words[-1].isdigit() or words[-1].lower() in ("recipe", "recipes")):
+            words.pop()
+        if len(words) >= 2 and all(re.fullmatch(r"[^\W_]+", word) for word in words):
+            return " ".join(word.capitalize() for word in words)[:100]
+    return None
 
 
 def _site_name(url: str) -> str:

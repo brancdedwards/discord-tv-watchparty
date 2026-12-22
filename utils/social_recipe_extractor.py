@@ -48,6 +48,13 @@ STEP_HEADING = re.compile(
     r"(?:\([^)]*\))?\s*(?::(.*)|\W*)$",
     re.IGNORECASE,
 )
+# Clutter that comes along when copying from a recipe site
+PAGE_CLUTTER = re.compile(
+    r"^(?:(?:\d+/\d+|[\d.½]+)x(?:\s+[\d./½]+x)*|cook mode.*|\(?keep screen awake\)?|original recipe .*yields.*|"
+    r"(?:de)?select all|local offers|jump to .*|(?:allrecipes|dotdash meredith|people inc)\b.*)$",
+    re.IGNORECASE,
+)
+PAGE_END = re.compile(r"^(?:nutrition (?:facts|information)\b.*|i made it|rate (?:it|this recipe)|reviews?(?: \(.*)?|you['’]ll also love)$", re.IGNORECASE)
 PROMO = re.compile(r"\b(follow (?:me|for|@)|subscribe|link in (?:my )?bio|save (?:this|for later)|use code)\b", re.IGNORECASE)
 LINK = re.compile(r"https?://[^\s)>\]]+|\b(?:[a-z0-9-]+\.)+(?:com|net|org|co|uk|ca|au)/[^\s)>\]]+", re.IGNORECASE)
 FACEBOOK_VIDEO_ID = re.compile(r"/reel/(\d+)|/videos/(?:[^/?]+/)?(\d+)|[?&]v=(\d+)")
@@ -212,6 +219,10 @@ def parse_caption(caption: str) -> tuple[list[str], list[str]]:
     numbered_steps = False  # steps are numbered, so a bulleted amount starts another ingredient list
 
     for line in _caption_lines(caption):
+        if PAGE_CLUTTER.match(line):
+            continue
+        if steps and PAGE_END.match(line):
+            break
         heading = INGREDIENT_HEADING.match(line)
         if heading and (heading.group(2) is not None or len(line.split()) <= 5):
             section, guessed_steps, numbered_steps = "ingredients", False, False
